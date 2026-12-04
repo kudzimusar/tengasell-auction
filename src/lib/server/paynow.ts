@@ -48,9 +48,78 @@ const INITIATE_FIELD_ORDER = [
   "status",
 ] as const;
 
+/** Live credentials present (both integration id and key). */
+export function credentialsConfigured(): boolean {
+  return !!process.env.PAYNOW_INTEGRATION_ID && !!process.env.PAYNOW_INTEGRATION_KEY;
+}
+
 /** Sandbox mode — activates when env credentials are absent. */
 export function isMockMode(): boolean {
-  return !process.env.PAYNOW_INTEGRATION_ID || !process.env.PAYNOW_INTEGRATION_KEY;
+  return !credentialsConfigured();
+}
+
+function readFlag(name: string): boolean | null {
+  const v = process.env[name];
+  if (v == null || v === "") return null;
+  const t = String(v).trim().toLowerCase();
+  if (t === "1" || t === "true" || t === "yes" || t === "on") return true;
+  if (t === "0" || t === "false" || t === "no" || t === "off") return false;
+  return null;
+}
+
+// ── payment-environment policy (R2 §4) ─────────────────────────────────
+//
+// The authority tier that governs ALL simulated-settlement surfaces (the
+// mock Paynow adapter here, and the trade engine's simulated order:pay —
+// mirrored in mini-services/trade-engine/pay-gate.ts, which enforces the
+// identical policy independently):
+//
+//   PAYMENT_ENV=production → simulated settlement prohibited, full stop.
+//     No flag can enable it — a real-money deployment's orders settle only
+//     through the real gateway (webhook / return-poll / sweep).
+//   PAYMENT_ENV=staging → the isolated, non-live-money environment
+//     authority for production-mode builds (demo/preview): simulated
+//     settlement allowed only with an EXPLICIT PAYNOW_ALLOW_MOCK=1 (BFF)
+//     / ALLOW_SIMULATED_PAYMENTS=1 (engine) opt-in.
+//   PAYMENT_ENV=dev (default when NODE_ENV≠production) → current dev
+//     semantics: explicit flag decides, unset = dev default allowed.
+//
+// The policy reads server-side process environment only — no
+// browser-controlled input can elevate payment authority.
+
+export type PaymentEnv = "production" | "staging" | "dev";
+
+export function paymentEnvironment(): PaymentEnv {
+  const raw = String(process.env.PAYMENT_ENV ?? "").trim().toLowerCase();
+  if (raw === "production" || raw === "prod") return "production";
+  if (raw === "staging") return "staging";
+  if (raw === "dev" || raw === "development") return "dev";
+  return process.env.NODE_ENV === "production" ? "production" : "dev";
+}
+
+/**
+ * MOCK PAYMENT SAFETY — whether the sandbox adapter may create/settle
+ * sessions on this deployment at all. Fail closed:
+ *   · live credentials configured → never (the real gateway is the only
+ *     settlement authority);
+ *   · payment environment production → never, REGARDLESS of any flag
+ *     (R2 §4 — a real-money deployment cannot fall back to the sandbox,
+ *     not even via PAYNOW_ALLOW_MOCK=1);
+ *   · payment environment staging → only with an explicit PAYNOW_ALLOW_MOCK=1
+ *     opt-in (production-mode builds used as isolated demos);
+ *   · payment environment dev → sandbox allowed by default, explicit
+ *     flag can disable.
+ * Without this gate a production deployment with missing Fly secrets would
+ * silently serve the sandbox page and approve REAL orders as paid with no
+ * money — the mock must never be the fallback for a misconfigured prod.
+ */
+export function mockPaymentsAllowed(): boolean {
+  if (credentialsConfigured()) return false;
+  const pe = paymentEnvironment();
+  if (pe === "production") return false; // no override exists (R2 §4)
+  const explicit = readFlag("PAYNOW_ALLOW_MOCK");
+  if (pe === "staging") return explicit === true;
+  return explicit == null ? true : explicit;
 }
 
 /** Mock credentials — only ever used to sign sandbox-mode responses. */
@@ -100,6 +169,28 @@ function parseForm(body: string): Record<string, string> {
   return out;
 }
 
+// ── gateway trust boundary ────────────────────────────────────────────
+
+/** Hosts we will ever call for gateway polling (or store as poll URLs). */
+const GATEWAY_HOSTS = new Set(["www.paynow.co.zw", "paynow.co.zw"]);
+
+/**
+ * Safe destination check for gateway-supplied URLs (pollurl from the
+ * initiate response or the resulturl webhook): the sandbox adapter's
+ * mock:// scheme, or an https:// URL on a Paynow host. Anything else —
+ * http, file, an internal host, a look-alike domain — is rejected and the
+ * stored poll URL is left untouched (fail closed: we never fetch it).
+ */
+export function isSafeGatewayUrl(url: string): boolean {
+  if (url.startsWith("mock://")) return true; // sandbox adapter, no network
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && GATEWAY_HOSTS.has(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 // ── initiate ──────────────────────────────────────────────────────────
 
 export interface InitiateTransactionParams {
@@ -129,11 +220,28 @@ export interface InitiateTransactionResult {
 /**
  * Start a Paynow transaction (real gateway, or the sandbox adapter when
  * credentials are absent). The response hash is verified in real mode.
+ *
+ * Fail closed: when credentials are absent but mock payments are NOT
+ * allowed on this deployment (production), the call declines instead of
+ * silently opening a sandbox session.
  */
 export async function initiateTransaction(
   params: InitiateTransactionParams,
 ): Promise<InitiateTransactionResult> {
-  if (isMockMode()) return mockInitiate(params);
+  if (isMockMode()) {
+    if (!mockPaymentsAllowed()) {
+      return {
+        ok: false,
+        status: "error",
+        browserUrl: "",
+        redirectUrl: "",
+        pollUrl: "",
+        error: "The payment gateway is not configured on this deployment.",
+        raw: {},
+      };
+    }
+    return mockInitiate(params);
+  }
 
   const fields: Record<string, string> = {
     id: integrationId(),

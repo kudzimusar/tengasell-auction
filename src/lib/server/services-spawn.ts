@@ -16,6 +16,7 @@ import { spawn } from "node:child_process";
 import net from "node:net";
 import fs from "node:fs";
 import path from "node:path";
+import { mockPaymentsAllowed, paymentEnvironment } from "./paynow";
 
 const HOME = process.env.HOME ?? "/home/z";
 const PROJECT = process.cwd();
@@ -32,6 +33,8 @@ interface ServiceSpec {
   logFile?: string;
   /** Skip (and warn once) while the service folder does not exist yet. */
   requireDir?: boolean;
+  /** Extra env for this service only (merged over process.env). */
+  extraEnv?: Record<string, string>;
 }
 
 function trailBinary(): string {
@@ -63,6 +66,18 @@ const SERVICES: ServiceSpec[] = [
     command: "bun",
     args: ["--hot", "index.ts"],
     bootTimeoutMs: 15_000,
+    // R6 payment safety + R2 §4 payment-environment policy: make the
+    // engine's simulated-settlement gate explicit instead of env-inheritance
+    // luck — the engine receives the SAME payment environment authority and
+    // an explicit flag value. In production the flag is forced "0" AND the
+    // engine independently re-evaluates its own copy of the policy from
+    // PAYMENT_ENV/NODE_ENV (defence in depth): a hand-set
+    // ALLOW_SIMULATED_PAYMENTS=1 on a production engine still fails closed.
+    extraEnv: {
+      PAYMENT_ENV: paymentEnvironment(),
+      ALLOW_SIMULATED_PAYMENTS:
+        paymentEnvironment() === "production" ? "0" : mockPaymentsAllowed() ? "1" : "0",
+    },
   },
   {
     // TUCS comms-service (Task 11-a) — user header x-tgs-user set by BFF.
@@ -146,7 +161,7 @@ async function spawnService(spec: ServiceSpec): Promise<void> {
       cwd: spec.cwd,
       detached: true,
       stdio: ["ignore", fd, fd],
-      env: { ...process.env },
+      env: { ...process.env, ...(spec.extraEnv ?? {}) },
     });
     child.unref();
     for (let i = 0; i < Math.ceil(spec.bootTimeoutMs / 500); i++) {

@@ -138,6 +138,17 @@ export async function tbPatch(
   return res.ok;
 }
 
+/** DELETE a record → success (false on 404 / failure). */
+export async function tbDelete(
+  collection: string,
+  id: number | string,
+): Promise<boolean> {
+  const res = await tbFetch(`/api/records/v1/${collection}/${id}`, {
+    method: "DELETE",
+  });
+  return res.ok;
+}
+
 export function nowIso(): string {
   return new Date().toISOString().replace(/\.\d+Z$/, "Z");
 }
