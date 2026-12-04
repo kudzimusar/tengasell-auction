@@ -19,8 +19,21 @@
 //     whose settlement did NOT complete (order still pending_payment, or
 //     the paynow_settlements journal not done — a crash between writes)
 //     are re-settled; settlePaidOrder is journal-guarded idempotent, so
-//     repeats converge and never double-write. Only paid sessions touched
-//     within the 48h payment-SLA window are considered.
+//     repeats converge and never double-write.
+//
+//     R2 §5 — the recovery window: the buyer's payment-SLA (48h) and the
+//     reconciliation retention policy are now SEPARATE concepts. Recovery
+//     candidates are driven by the settlement journal (status pending),
+//     which is bounded by construction (completed settlements exit), so
+//     no paid transaction can age out of recovery: 1 hour, 49 hours or 7
+//     days old, an incomplete paid settlement remains eligible for safe
+//     automatic recovery. When such a settlement is still incomplete
+//     beyond the payment-SLA window, a durable operational exception
+//     (audit row "paynow:recovery-exception" + journal last_error) is
+//     raised ONCE for explicit finance action — never silently dropped.
+//     A session-status safety net (paid sessions with no journal row at
+//     all — settle attempt crashed before the claim insert) is scanned in
+//     a rotating batch with no age cutoff either.
 //
 // Idempotent by construction: settlePaidOrder claims the unique
 // paynow_settlements journal row before writing and marks it done after
@@ -33,25 +46,29 @@
 import { isMockMode, isSafeGatewayUrl, pollStatus } from "./paynow";
 import {
   getSettlementByReference,
+  getOrderSettled,
   patchSession,
   settlePaidOrder,
   toSessionRow,
 } from "./paynow-order";
-import { tbCreate, tbList, nowIso } from "./trailbase-admin";
+import { tbCreate, tbList, tbPatch, nowIso } from "./trailbase-admin";
 
 /** Only re-check sessions that have been pending for at least this long —
  *  the buyer's return-page poll (every 4s) handles the hot path; this
  *  sweep is the cold backup, so it stays behind by 2 minutes. */
 const SWEEP_MIN_AGE_MS = 120_000;
 const SWEEP_LIMIT = 20;
-/** Recovery lane horizon — matches the payment-SLA window. */
-const RECOVERY_WINDOW_MS = 48 * 60 * 60 * 1000;
+/** Buyer payment-SLA window — the deadline for paying, NOT a retention
+ *  policy for reconciliation (R2 §5: recovery itself has no age limit). */
+const PAYMENT_SLA_MS = 48 * 60 * 60 * 1000;
 
 const g = globalThis as unknown as {
   __tgsPaynowSweep?: NodeJS.Timeout;
   /** R2 fairness cursor — last session id checked by lane 1 (rotating). */
   __tgsPaynowSweepCursor?: number;
   __tgsPaynowRecoveryCursor?: number;
+  /** Safety-net cursor — paid sessions with no journal row (rotating). */
+  __tgsPaynowNetCursor?: number;
 };
 
 function toSweepIso(msAgo: number): string {
@@ -89,6 +106,8 @@ export interface SweepResult {
 export interface RecoveryResult {
   checked: number;
   recovered: number;
+  /** Aged paid settlements surfaced as durable finance exceptions. */
+  exceptions: number;
 }
 
 /** Poll stale pending sessions on Paynow and apply their true status. */
@@ -191,41 +210,153 @@ export async function sweepPendingPaynowSessions(): Promise<SweepResult> {
 }
 
 /**
- * R3 — settlement recovery: sessions marked paid whose settlement did not
- * finish (order not paid yet, or journal not done). settlePaidOrder is
- * idempotent (journal-guarded); completed sessions are skipped cheaply.
+ * R3/R2§5 — settlement recovery, driven by the settlement journal so it
+ * has NO age cutoff: every incomplete settlement (journal status pending)
+ * is retried regardless of how old it is — 1 hour, 49 hours or 7 days.
+ * The journal is bounded by construction (completed settlements exit the
+ * pending set), so the lane stays cheap even as the platform grows.
  */
 export async function sweepSettlementRecovery(): Promise<RecoveryResult> {
-  if (isMockMode()) return { checked: 0, recovered: 0 };
+  if (isMockMode()) return { checked: 0, recovered: 0, exceptions: 0 };
 
-  const cursor = g.__tgsPaynowRecoveryCursor ?? 0;
-  const rows = await tbList("paynow_sessions", {
-    "filter[status][$eq]": "paid",
-    "filter[updated_at][$gte]": toSweepIso(RECOVERY_WINDOW_MS),
-    "filter[id][$gt]": cursor,
+  let recovered = 0;
+  let exceptions = 0;
+  let checked = 0;
+
+  // ── lane 2a — journal-driven recovery (no age window) ────────────────
+  const rows = await tbList("paynow_settlements", {
+    "filter[status][$eq]": "pending",
     order: "id",
     limit: SWEEP_LIMIT,
   });
-
-  let recovered = 0;
+  checked = rows.length;
 
   for (const raw of rows) {
+    const journal = {
+      id: Number(raw.id ?? 0),
+      reference: String(raw.reference ?? ""),
+      order_id: Number(raw.order_id ?? 0),
+      updated_at: String(raw.updated_at ?? ""),
+    };
+
+    const sessionRows = await tbList("paynow_sessions", {
+      "filter[reference][$eq]": journal.reference,
+      limit: 1,
+    });
+    const session = toSessionRow(sessionRows[0] ?? null);
+
+    if (!session) {
+      // The session row is gone — nothing to settle, but the journal must
+      // not retry forever: close it as orphaned with the evidence intact.
+      await tbPatch("paynow_settlements", journal.id, {
+        status: "orphaned",
+        last_error: "orphaned: session row not found",
+        updated_at: nowIso(),
+      }).catch(() => undefined);
+      continue;
+    }
+
+    if (session.status === "paid") {
+      // incomplete settlement for a paid session — retry REGARDLESS of age.
+      const order = await settlePaidOrder(session);
+      if (order?.status === "paid" && (await getSettlementByReference(session.reference))?.status === "done") {
+        recovered += 1;
+      }
+      continue;
+    }
+
+    // session no longer paid (cancelled/failed/disputed after the claim —
+    // e.g. a dispute superseded the paid state): nothing to settle, ever.
+    await tbPatch("paynow_settlements", journal.id, {
+      status: "superseded",
+      last_error: `superseded: session ${session.status}`,
+      updated_at: nowIso(),
+    });
+  }
+
+  // ── lane 2a′ — aged paid settlements → durable finance exception ──────
+  // Paid sessions whose settlement is STILL incomplete beyond the buyer
+  // payment-SLA (48h) are surfaced once, durably, for finance action —
+  // never silently dropped. Recovery itself keeps retrying (above).
+  // Age is measured on the journal's CREATED_AT — retries and takeovers
+  // refresh updated_at/lease but preserve created_at, so a persistently
+  // failing settlement cannot escape the exception lane by being retried.
+  const agedRows = await tbList("paynow_settlements", {
+    "filter[status][$eq]": "pending",
+    "filter[created_at][$lte]": toSweepIso(PAYMENT_SLA_MS),
+    order: "id",
+    limit: SWEEP_LIMIT,
+  });
+  for (const raw of agedRows) {
+    const journalId = Number(raw.id ?? 0);
+    const reference = String(raw.reference ?? "");
+    const sessionRows = await tbList("paynow_sessions", {
+      "filter[reference][$eq]": reference,
+      limit: 1,
+    });
+    const session = toSessionRow(sessionRows[0] ?? null);
+    if (!session || session.status !== "paid") continue;
+
+    // dedup by action+entity+entity_id on the SESSION row — session ids
+    // are stable, unlike journal row ids which takeover replaces — so the
+    // exception is raised exactly once per paid session, ever.
+    const prior = await tbList("audit_events", {
+      "filter[action][$eq]": "paynow:recovery-exception",
+      "filter[entity][$eq]": "paynow_sessions",
+      "filter[entity_id][$eq]": session.id,
+      limit: 1,
+    });
+    if (prior.length > 0) continue;
+
+    await tbCreate("audit_events", {
+      user: null,
+      action: "paynow:recovery-exception",
+      entity: "paynow_sessions",
+      entity_id: session.id,
+      source: "recovery",
+      payload: JSON.stringify({
+        reference,
+        journalId,
+        orderId: session.order_id,
+        amount: session.amount,
+        reason: "paid-but-unsettled beyond payment-SLA — finance action required (refund or reconcile)",
+        lastError: String(raw.last_error ?? ""),
+      }),
+      created_at: nowIso(),
+    });
+    await tbPatch("paynow_settlements", journalId, {
+      last_error: "aged-exception: paid session unsettled beyond 48h SLA — finance action required",
+      updated_at: nowIso(),
+    });
+    exceptions += 1;
+  }
+
+  // ── lane 2b — safety net: paid sessions with NO journal row at all ────
+  // (the settle attempt crashed before the claim insert, or the journal
+  // store was unreachable). Rotating batch, no age cutoff: every paid
+  // session is visited across rotations and journal-done rows exit early.
+  const netCursor = g.__tgsPaynowNetCursor ?? 0;
+  const paidRows = await tbList("paynow_sessions", {
+    "filter[status][$eq]": "paid",
+    "filter[id][$gt]": netCursor,
+    order: "id",
+    limit: SWEEP_LIMIT,
+  });
+  for (const raw of paidRows) {
     const session = toSessionRow(raw);
     if (!session) continue;
-
     const journal = await getSettlementByReference(session.reference);
-    if (journal?.status === "done") continue; // fully settled — cheap skip
-
-    // Journal missing or stale/pending → (re-)run the journal-guarded
-    // settle: completes order/payment/notification/audit + marks done.
+    if (journal) continue; // exists → any status → lane 2a owns/skips it
+    const marker = await getOrderSettled(session.order_id);
+    if (marker) continue; // order completed under another reference
+    // paid session with no journal and no marker — settle it now.
     const order = await settlePaidOrder(session);
     if (order?.status === "paid") recovered += 1;
   }
+  const netLastId = paidRows.length ? Number(paidRows[paidRows.length - 1]?.id ?? 0) : 0;
+  g.__tgsPaynowNetCursor = paidRows.length < SWEEP_LIMIT ? 0 : netLastId;
 
-  const lastId = rows.length ? Number(rows[rows.length - 1]?.id ?? 0) : 0;
-  g.__tgsPaynowRecoveryCursor = rows.length < SWEEP_LIMIT ? 0 : lastId;
-
-  return { checked: rows.length, recovered };
+  return { checked, recovered, exceptions };
 }
 
 /** Start the 60s sweep once per server process (live mode only). */
