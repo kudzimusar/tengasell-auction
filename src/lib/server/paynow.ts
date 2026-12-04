@@ -134,7 +134,7 @@ function integrationKey(): string {
   return isMockMode() ? MOCK_INTEGRATION_KEY : String(process.env.PAYNOW_INTEGRATION_KEY);
 }
 
-// ── hash ─────────────────────────────────────────────────────
+// ── hash ─────────────────────────────────────────────────────────────
 
 /**
  * Paynow hash: concatenate `values` in order, encodeURIComponent the
@@ -169,7 +169,7 @@ function parseForm(body: string): Record<string, string> {
   return out;
 }
 
-// ── gateway trust boundary ────────────────────────────────────
+// ── gateway trust boundary ────────────────────────────────────────────
 
 /** Hosts we will ever call for gateway polling (or store as poll URLs). */
 const GATEWAY_HOSTS = new Set(["www.paynow.co.zw", "paynow.co.zw"]);
@@ -191,7 +191,7 @@ export function isSafeGatewayUrl(url: string): boolean {
   }
 }
 
-// ── initiate ──────────────────────────────────────────────────
+// ── initiate ──────────────────────────────────────────────────────────
 
 export interface InitiateTransactionParams {
   reference: string;
@@ -249,7 +249,7 @@ export async function initiateTransaction(
     amount: params.amount.toFixed(2),
     additionalinfo: params.additionalInfo,
     returnurl: params.returnUrl,
-    resulturl: params.resulturl,
+    resulturl: params.resultUrl,
     authemail: params.authEmail ?? "",
     status: "Message", // literal required by the web-payments spec
   };
@@ -314,7 +314,7 @@ export async function initiateTransaction(
   };
 }
 
-// ── poll ──────────────────────────────────────────────────────
+// ── poll ──────────────────────────────────────────────────────────────
 
 export interface PollStatusResult {
   /** Normalized lowercase status. */
@@ -374,7 +374,7 @@ export async function pollStatus(pollUrl: string): Promise<PollStatusResult> {
   };
 }
 
-// ── resulturl webhook ─────────────────────────────────────────
+// ── resulturl webhook ─────────────────────────────────────────────────
 
 /**
  * Validate the hash of the fields Paynow POSTs to the resulturl. `fields`
@@ -389,7 +389,7 @@ export function validateCallback(
   return hashFields(fields, key) === provided.toUpperCase();
 }
 
-// ── sandbox (mock) adapter — same shapes, no network ──────────
+// ── sandbox (mock) adapter — same shapes, no network ──────────────────
 
 interface MockSession {
   reference: string;
