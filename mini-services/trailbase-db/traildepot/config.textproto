@@ -145,6 +145,20 @@ record_apis: [
     create_access_rule: "EXISTS(SELECT 1 FROM _user WHERE id = _USER_.id AND admin = TRUE)"
   },
   {
+    # Paynow settlement claim ledger — append-only claim epochs (R3 §3):
+    # the database-atomic claim/lease arbiters for paynow settlement
+    # workers. UNIQUE(reference, epoch) makes exactly one claimant win
+    # per epoch; rows are never deleted (payment evidence is preserved),
+    # and the only UPDATE is a failing claimant expiring its own lease.
+    # Admin token only (written by /api/paynow/* routes and the sweep).
+    name: "paynow_settlement_claims"
+    table_name: "paynow_settlement_claims"
+    acl_authenticated: [CREATE, READ, UPDATE]
+    read_access_rule: "EXISTS(SELECT 1 FROM _user WHERE id = _USER_.id AND admin = TRUE)"
+    create_access_rule: "EXISTS(SELECT 1 FROM _user WHERE id = _USER_.id AND admin = TRUE)"
+    update_access_rule: "EXISTS(SELECT 1 FROM _user WHERE id = _USER_.id AND admin = TRUE)"
+  },
+  {
     # Public feedback (Yahoo Auctions-style ratings)
     name: "ratings"
     table_name: "ratings"
