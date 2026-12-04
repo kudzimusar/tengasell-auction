@@ -28,7 +28,7 @@ Buyer (PWA)                      Next.js BFF                       Paynow       
     │ 6. browser returns to RETURN   │                               │                   │
     │    URL (#/orders/{id})         │                               │                   │
     │ 7. order page polls every 4s ─│ POST /api/paynow/poll         │                   │
-    │    ← paid → toast + reload ──│  { orderId } → settle if paid │── pollurl GET ▶  │
+    │    ← paid → toast + reload ───│  { orderId } → settle if paid │── pollurl GET ▶  │
     │                                │                               │                   │
     │                                │ 8. sweep (60s, live only)     │                   │
     │                                │    paynow-reconcile.ts polls  │                   │
