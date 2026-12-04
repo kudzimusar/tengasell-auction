@@ -224,7 +224,7 @@ export async function fetchOrderWithUserToken(
   }
 }
 
-// ── sessions ──────────────────────────────────────────────────────
+// ── sessions ──────────────────────────────────────────────────────────
 
 export async function loadSessionByReference(
   reference: string,
@@ -271,7 +271,7 @@ export async function patchSession(
 // (duplicate_payment). An in-process Set is kept only as a fast
 // same-process guard — correctness never depends on it.
 //
-// ── claim leases (R2 §3) ─────────────────────────────────────
+// ── claim leases (R2 §3) ─────────────────────────────────────────────
 //
 // Every claim carries a random `claim_token` and a `lease_expires`
 // instant. Claim takeover is DB-arbitrated compare-and-swap: the stale row
@@ -734,7 +734,7 @@ async function ensureOrderPayAudit(
   });
 }
 
-// ── reference + redirect helpers ──────────────────────────────────
+// ── reference + redirect helpers ──────────────────────────────────────
 
 /** Merchant reference, e.g. TS-ORDR13-1760879823001 (order id + epoch ms). */
 export function makeReference(orderId: number): string {
