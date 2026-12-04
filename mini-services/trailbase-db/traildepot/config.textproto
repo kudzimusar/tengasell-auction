@@ -134,6 +134,17 @@ record_apis: [
     update_access_rule: "EXISTS(SELECT 1 FROM _user WHERE id = _USER_.id AND admin = TRUE)"
   },
   {
+    # Paynow order-settlement marker — the order-level invariant
+    # (TENGASELL-PAY-R1-SECURITY-01-R2 §2/§3): order_id PRIMARY KEY means
+    # exactly one authoritative settlement per order, ever. Admin token
+    # only (written once by the settlement winner, read by the sweep).
+    name: "paynow_order_settled"
+    table_name: "paynow_order_settled"
+    acl_authenticated: [CREATE, READ]
+    read_access_rule: "EXISTS(SELECT 1 FROM _user WHERE id = _USER_.id AND admin = TRUE)"
+    create_access_rule: "EXISTS(SELECT 1 FROM _user WHERE id = _USER_.id AND admin = TRUE)"
+  },
+  {
     # Public feedback (Yahoo Auctions-style ratings)
     name: "ratings"
     table_name: "ratings"
