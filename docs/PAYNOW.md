@@ -28,7 +28,7 @@ Buyer (PWA)                      Next.js BFF                       Paynow       
     │ 6. browser returns to RETURN   │                               │                   │
     │    URL (#/orders/{id})         │                               │                   │
     │ 7. order page polls every 4s ─│ POST /api/paynow/poll         │                   │
-    │    ← paid → toast + reload ───│  { orderId } → settle if paid │── pollurl GET ▶  │
+    │    ← paid → toast + reload ──│  { orderId } → settle if paid │── pollurl GET ▶  │
     │                                │                               │                   │
     │                                │ 8. sweep (60s, live only)     │                   │
     │                                │    paynow-reconcile.ts polls  │                   │
@@ -241,3 +241,99 @@ The runner is installed `--no-save` at the pinned version so the shared
 `package-lock.json` does not move for a dev-only tool — bun-based local
 development installs it the same way when working on the suite.
 
+
+
+---
+
+## §9 — Settlement hardening (TENGASELL-PAY-R1-SECURITY-01-R2)
+
+The R2 corrective programme hardens settlement to database-enforced
+guarantees. Four changes, all enforced by SQLite itself (migration
+`U1000000008__paynow_settlement_guards.sql`):
+
+### 9.1 — The order-level settlement invariant (§2)
+
+`paynow_order_settled` is the authoritative completion marker:
+`order_id` is the **PRIMARY KEY** — an order settles exactly once, ever.
+The durable settlement steps (order transition, payments row) run first;
+the marker INSERT is the atomic instant the settlement becomes
+authoritative. Only the marker's owner fires the finance `order.paid`
+event (escrow funded once) and the seller notification.
+
+A **second, distinct successful gateway reference** finds the marker
+occupied and is routed to the durable duplicate-payment exception path:
+journal row → `status = duplicate_payment` (gateway evidence preserved),
+an `audit_events` row `paynow:duplicate-payment` (both references,
+amounts, method), and a `paynow.duplicate-payment` event to the finance
+service (its `events_log` is the actionable queue for a human refund
+decision — the finance sweep never funds an order twice, so this signal
+moves no money). No second normal settlement, no second payments row on
+the sequential path, no duplicate escrow funding — ever.
+
+### 9.2 — Claim leases: database-arbitrated compare-and-swap (§3)
+
+Every settlement claim carries a random `claim_token` and a
+`lease_expires` instant. Takeover of a stale claim is DELETE + re-INSERT
+on the `UNIQUE(reference)` row — the unique index is the CAS arbiter, so
+two workers racing to take over the same claim cannot both win: SQLite
+serializes the insert and the loser backs off on a fresh lease it must
+respect. Completion writes are token-checked (a stale worker resuming
+after its lease expired can never overwrite a newer claimant's completed
+work). A failed attempt expires its own lease immediately so recovery
+retries without waiting out the window. Pre-R2 rows (NULL token/lease)
+are takeover-eligible by construction — no backfill required.
+
+### 9.3 — The payment-environment policy (§4)
+
+`PAYMENT_ENV` (falling back to `NODE_ENV`) resolves to
+`production | staging | dev` and governs **every** simulated-settlement
+surface — the BFF's mock Paynow adapter and the trade engine's
+simulated `order:pay` gate enforce the identical policy independently:
+
+| Environment | Simulated settlement |
+| --- | --- |
+| `production` | **Prohibited — no flag can enable it** (`PAYNOW_ALLOW_MOCK` / `ALLOW_SIMULATED_PAYMENTS` are ignored) |
+| `staging` | Only with the explicit opt-in flag set to 1 (isolated demo authority for production-mode builds — cannot be mistaken for live money) |
+| `dev` | Explicit flag decides; unset = dev default (allowed) |
+
+The BFF spawns the engine with the resolved environment + an explicit
+flag value; the engine re-evaluates its own copy of the policy from its
+environment (defence in depth: a hand-edited engine flag on a production
+deployment still fails closed). No browser-controlled input can elevate
+payment authority — the policy reads server-side process environment
+only.
+
+### 9.4 — The recovery window (§5)
+
+The buyer's payment-SLA (48h deadline to pay) and the reconciliation
+retention policy are now separate concepts. Settlement recovery is
+driven by the settlement journal (`status = pending` — a bounded set),
+so **an incomplete paid settlement never ages out of recovery**: 1 hour,
+49 hours or 7 days old, it is retried. A paid settlement that is still
+incomplete beyond the payment-SLA is surfaced **once** as a durable
+operational exception (`audit_events` row `paynow:recovery-exception`,
+journal `last_error`) for explicit finance action — never silently
+dropped. A rotating safety net also scans paid sessions with **no journal
+row at all** (settle attempt crashed before the claim insert), with no
+age cutoff.
+
+### 9.5 — Verification
+
+- The negative-test suite grew from 60 to **87 cases** (10 files): three
+  new files pin the order invariant (`order-invariant.test.ts`), claim
+  exclusivity (`claim-exclusivity.test.ts`) and the recovery window
+  (`recovery-window.test.ts`); `mock-safety.test.ts` gained the
+  production-denial matrix (production + flag = still blocked; staging
+  authority matrix; `paymentEnvironment` precedence).
+- Migration certification is reproducible: `node
+  ops/paynow-migration-cert.ts` — clean install, upgrade from the live
+  recovered database state (U7→U8), constraint proofs (duplicate
+  reference rejected, '' references allowed, marker PK + UNIQUE, NULL
+  leases for pre-R2 rows) and a rollback drill — **12/12 pass**, on
+  disposable databases only.
+
+```bash
+npx vitest run
+# Test Files  10 passed (10)
+#      Tests   87 passed (87)
+```
