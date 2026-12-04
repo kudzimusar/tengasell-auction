@@ -13,7 +13,8 @@
 //   · finance "order.paid" event (fire-and-forget — same shape the trade
 //     engine sends; the finance 60s sweep backfills if it is missed)
 
-import { tbCreate, tbGet, tbList, tbPatch, nowIso } from "./trailbase-admin";
+import { randomBytes } from "node:crypto";
+import { tbCreate, tbDelete, tbGet, tbList, tbPatch, nowIso } from "./trailbase-admin";
 import { isMockMode } from "./paynow";
 
 const TRAILBASE = process.env.TRAILBASE_URL ?? "http://localhost:3001";
@@ -74,11 +75,20 @@ export interface SettlementRow {
   id: number;
   reference: string; // UNIQUE — the atomic claim key
   order_id: number;
-  status: string; // pending (in flight / crashed) | done (fully settled)
+  status: string; // pending | done | duplicate_payment | superseded | orphaned
   attempts: number;
+  claim_token: string | null; // lease owner (null = pre-R2 row = expired lease)
+  lease_expires: string | null; // ISO instant the claim may be taken over
   last_error: string | null;
   created_at: string;
   updated_at: string;
+}
+
+/** paynow_order_settled row — the authoritative order-level marker (§2). */
+export interface OrderSettledRow {
+  order_id: number;
+  reference: string; // UNIQUE — the authoritative payment
+  completed_at: string;
 }
 
 export function toSettlementRow(
@@ -91,9 +101,22 @@ export function toSettlementRow(
     order_id: Number(r.order_id ?? 0),
     status: String(r.status ?? "pending"),
     attempts: Number(r.attempts ?? 1),
+    claim_token: r.claim_token != null ? String(r.claim_token) : null,
+    lease_expires: r.lease_expires != null ? String(r.lease_expires) : null,
     last_error: r.last_error != null ? String(r.last_error) : null,
     created_at: String(r.created_at ?? ""),
     updated_at: String(r.updated_at ?? ""),
+  };
+}
+
+export function toOrderSettledRow(
+  r: Record<string, unknown> | null,
+): OrderSettledRow | null {
+  if (!r) return null;
+  return {
+    order_id: Number(r.order_id ?? 0),
+    reference: String(r.reference ?? ""),
+    completed_at: String(r.completed_at ?? ""),
   };
 }
 
@@ -201,7 +224,7 @@ export async function fetchOrderWithUserToken(
   }
 }
 
-// ── sessions ──────────────────────────────────────────────────────────
+// ── sessions ──────────────────────────────────────────────────────
 
 export async function loadSessionByReference(
   reference: string,
@@ -244,8 +267,21 @@ export async function patchSession(
 // paid session. `reference` is UNIQUE in SQLite: the first insert wins and
 // every later caller (webhook, return-page poll, reconcile sweep — in any
 // process) can see whether settlement is in flight (pending), complete
-// (done) or abandoned (stale pending → recoverable). An in-process Set is
-// kept only as a fast same-process guard — correctness never depends on it.
+// (done), or a duplicate that was routed to the exception path
+// (duplicate_payment). An in-process Set is kept only as a fast
+// same-process guard — correctness never depends on it.
+//
+// ── claim leases (R2 §3) ─────────────────────────────────────
+//
+// Every claim carries a random `claim_token` and a `lease_expires`
+// instant. Claim takeover is DB-arbitrated compare-and-swap: the stale row
+// is DELETED by id and re-INSERTED with the new token — the UNIQUE
+// (reference) index serializes the insert, so of two racing takeovers
+// exactly one wins; the loser re-reads the row and sees a fresh lease it
+// must respect. Completion writes are token-checked: a stale worker that
+// resumes after losing its lease can never overwrite a newer claimant's
+// completed work. Rows with a NULL token (pre-R2) are treated as expired
+// leases — takeover-eligible, identical to the previous staleness rule.
 
 /** Journal claims older than this are considered abandoned (claimant
  *  crashed mid-settlement) and may be taken over by any caller. */
@@ -253,6 +289,22 @@ const CLAIM_FRESH_MS = 120_000;
 
 /** In-process settle guard — fast path only (see journal above). */
 const settling = new Set<number>();
+
+function newClaimToken(): string {
+  return randomBytes(16).toString("hex");
+}
+
+function isLeaseFresh(row: SettlementRow): boolean {
+  // NULL lease (pre-R2 row) = expired: takeover-eligible.
+  if (!row.claim_token || !row.lease_expires) return false;
+  const t = Date.parse(row.lease_expires);
+  return Number.isFinite(t) && t > Date.now();
+}
+
+function isTerminalStatus(status: string): boolean {
+  return status === "done" || status === "duplicate_payment" ||
+    status === "superseded" || status === "orphaned";
+}
 
 export async function getSettlementByReference(
   reference: string,
@@ -264,19 +316,146 @@ export async function getSettlementByReference(
   return toSettlementRow(rows[0] ?? null);
 }
 
-function isClaimFresh(row: SettlementRow): boolean {
-  const t = Date.parse(row.updated_at);
-  return Number.isFinite(t) && Date.now() - t < CLAIM_FRESH_MS;
+/** The authoritative order-level marker, when the order has completed
+ *  settlement (§2 — exactly one reference per order, enforced by the
+ *  paynow_order_settled PRIMARY KEY). */
+export async function getOrderSettled(
+  orderId: number,
+): Promise<OrderSettledRow | null> {
+  const rows = await tbList("paynow_order_settled", {
+    "filter[order_id][$eq]": orderId,
+    limit: 1,
+  });
+  return toOrderSettledRow(rows[0] ?? null);
 }
 
-async function markSettlementDone(reference: string): Promise<void> {
+/**
+ * Acquire (or take over) the settlement claim for a reference.
+ *
+ * The UNIQUE(reference) index is the arbiter — this is compare-and-swap,
+ * not a read-then-write: on takeover the stale row is deleted and
+ * re-inserted with a fresh token, and the insert itself decides the
+ * winner. Returns the winning token, or null when another claimant owns
+ * the settlement (fresh lease / terminal state / store failure — all
+ * fail closed: no claim, no settle).
+ */
+async function acquireClaim(
+  session: PaynowSessionRow,
+): Promise<{ token: string; attempts: number } | null> {
+  const journal = await getSettlementByReference(session.reference);
+  if (journal && isTerminalStatus(journal.status)) return null;
+
+  const token = newClaimToken();
+  const lease = new Date(Date.now() + CLAIM_FRESH_MS)
+    .toISOString()
+    .replace(/\.\d+Z$/, "Z");
+  const now = nowIso();
+
+  // 1. first acquisition — the INSERT decides (UNIQUE reference)
+  const id = await tbCreate("paynow_settlements", {
+    reference: session.reference,
+    order_id: session.order_id,
+    status: "pending",
+    attempts: journal?.attempts ?? 1,
+    claim_token: token,
+    lease_expires: lease,
+    created_at: now,
+    updated_at: now,
+  });
+  if (id != null) return { token, attempts: journal?.attempts ?? 1 };
+
+  // 2. insert lost — someone holds the reference (or a transient store
+  //    failure). Distinguish by re-reading the row.
+  const held = await getSettlementByReference(session.reference);
+  if (!held) return null; // store failure — no claim, no settle (fail closed)
+  if (isTerminalStatus(held.status)) return null;
+  if (isLeaseFresh(held)) return null; // active claimant — let it finish
+
+  // 3. stale claim — take over: DELETE + re-INSERT; the unique index
+  //    arbitrates between concurrent takers (the loser's INSERT fails).
+  const deleted = await tbDelete("paynow_settlements", held.id);
+  if (!deleted) return null; // row was replaced mid-takeover — re-read next call
+  const retakeToken = newClaimToken();
+  const retakeLease = new Date(Date.now() + CLAIM_FRESH_MS)
+    .toISOString()
+    .replace(/\.\d+Z$/, "Z");
+  const retaken = await tbCreate("paynow_settlements", {
+    reference: session.reference,
+    order_id: session.order_id,
+    status: "pending",
+    attempts: (held.attempts ?? 1) + 1,
+    claim_token: retakeToken,
+    lease_expires: retakeLease,
+    last_error: held.last_error ?? null,
+    created_at: held.created_at ?? nowIso(),
+    updated_at: nowIso(),
+  });
+  if (retaken == null) return null; // another taker won the race
+  return { token: retakeToken, attempts: (held.attempts ?? 1) + 1 };
+}
+
+/** Complete the journal for a reference — token-checked: a stale worker
+ *  (lost its lease to a newer claimant) must NOT overwrite their result. */
+async function markSettlementDone(
+  reference: string,
+  token: string | null,
+): Promise<void> {
   const row = await getSettlementByReference(reference);
-  if (row && row.status !== "done") {
-    await tbPatch("paynow_settlements", row.id, {
-      status: "done",
+  if (!row || isTerminalStatus(row.status)) return;
+  if (token != null && row.claim_token != null && row.claim_token !== token) {
+    // A newer claimant owns the row — its own completion is authoritative.
+    return;
+  }
+  await tbPatch("paynow_settlements", row.id, {
+    status: "done",
+    claim_token: token,
+    updated_at: nowIso(),
+  });
+}
+
+/** Route a confirmed additional payment into the durable exception path
+ *  (§2): the gateway transaction evidence is preserved on the journal row
+ *  (status duplicate_payment), an audit row records both references, and
+ *  the finance service receives a durable exception event (its events_log
+ *  is the actionable queue for finance action — refund or reconciliation). */
+async function recordDuplicatePayment(
+  session: PaynowSessionRow,
+  order: OrderRow,
+  authoritative: OrderSettledRow,
+): Promise<void> {
+  const journal = await getSettlementByReference(session.reference);
+  if (journal && !isTerminalStatus(journal.status)) {
+    await tbPatch("paynow_settlements", journal.id, {
+      status: "duplicate_payment",
+      last_error: `duplicate-payment: order already settled by ${authoritative.reference}`.slice(0, 200),
       updated_at: nowIso(),
     });
   }
+  await tbCreate("audit_events", {
+    user: null,
+    action: "paynow:duplicate-payment",
+    entity: "orders",
+    entity_id: order.id,
+    source: "settle",
+    payload: JSON.stringify({
+      reference: session.reference,
+      authoritativeReference: authoritative.reference,
+      sessionAmount: session.amount,
+      orderAmount: order.final_price,
+      method: session.method,
+    }),
+    created_at: nowIso(),
+  });
+  // Fire-and-forget durable exception event for the finance console
+  // (events_log) — the finance 60s sweep never funds an order twice, so
+  // this is a signal for a human refund decision, not money movement.
+  financeEvent("paynow.duplicate-payment", {
+    orderId: order.id,
+    reference: session.reference,
+    authoritativeReference: authoritative.reference,
+    amount: session.amount,
+    method: session.method,
+  });
 }
 
 /**
@@ -284,11 +463,22 @@ async function markSettlementDone(reference: string): Promise<void> {
  * The payments row records the gateway path (method "paynow-{method}")
  * with the TS-ORDR reference.
  *
- * Idempotency is DURABLE: the paynow_settlements journal row (unique on
- * reference) is claimed before any write and marked done after the last
- * one, so repeat deliveries, concurrent callers and process crashes can
- * neither double-write (payments/notifications/audit) nor strand a paid
- * session half-settled — the reconcile sweep recovers stale claims.
+ * Idempotency is DURABLE and now also ORDER-LEVEL (R2 §2/§3):
+ *   · the paynow_settlements journal row (UNIQUE on reference) is claimed
+ *     with a random token + lease before any write — compare-and-swap via
+ *     the unique index, so concurrent webhook / poll / sweep workers in
+ *     any process converge on exactly one claimant;
+ *   · the durable steps (order transition, payments row) are
+ *     individually idempotent, so crash-recovery replays them without
+ *     double-writing;
+ *   · the paynow_order_settled marker (order_id PRIMARY KEY) is inserted
+ *     only AFTER the steps succeed — the DB-enforced invariant that an
+ *     order settles exactly once. Only the marker's owner fires the
+ *     finance order.paid event, so escrow is funded exactly once;
+ *   · a second, distinct successful gateway reference finds the marker
+ *     occupied and is routed to the durable duplicate-payment exception
+ *     path (journal status + audit + finance exception event) — evidence
+ *     preserved, no second settlement, no second escrow funding.
  */
 export async function settlePaidOrder(
   session: PaynowSessionRow,
@@ -327,60 +517,87 @@ export async function settlePaidOrder(
 
   // 1. fully settled already → cheap no-op for every later caller
   const journal = await getSettlementByReference(session.reference);
-  if (journal?.status === "done") return order;
+  if (journal && isTerminalStatus(journal.status)) return order;
 
   // 2. same-process fast guard (concurrent webhook/poll/sweep here)
   if (settling.has(session.order_id)) return order;
 
-  // 3. another process is actively settling (fresh claim) → let it finish
-  if (journal && journal.status === "pending" && isClaimFresh(journal)) {
-    return order;
-  }
-
   settling.add(session.order_id);
   try {
-    let claim = journal;
-    if (!claim) {
-      // 4. atomic claim: UNIQUE(reference) — exactly one process wins
-      const now = nowIso();
-      const id = await tbCreate("paynow_settlements", {
-        reference: session.reference,
-        order_id: session.order_id,
-        status: "pending",
-        attempts: 1,
-        created_at: now,
-        updated_at: now,
-      });
-      if (id == null) {
-        // Lost the race (or the store is unreachable) — never settle
-        // without holding a claim: fail closed and let the webhook/poll/
-        // sweep retry.
-        const raced = await getSettlementByReference(session.reference);
-        if (raced?.status === "done") return order;
-        if (raced && isClaimFresh(raced)) return order;
-        if (!raced) return order; // store failure — no claim, no settle
-        claim = raced; // stale claim — take over below
-      }
-    }
-    if (claim && claim.status === "pending") {
-      // take-over / retry marker (also refreshes claim freshness)
-      await tbPatch("paynow_settlements", claim.id, {
-        attempts: claim.attempts + 1,
-        updated_at: nowIso(),
-      });
-    }
+    // 3. DB-arbitrated claim: UNIQUE(reference) + lease — exactly one
+    //    claimant wins, in this process or any other.
+    const claim = await acquireClaim(session);
+    if (!claim) return order; // another claimant owns it — fail closed
 
     try {
+      // 4. order-level marker pre-check: a confirmed payment arriving for
+      //    an order that is already authoritatively settled is routed to
+      //    the duplicate-payment exception path BEFORE any write (no
+      //    second payments row, no second notification).
+      const markerBefore = await getOrderSettled(order.id);
+      if (markerBefore && markerBefore.reference !== session.reference) {
+        await recordDuplicatePayment(session, order, markerBefore);
+        return order;
+      }
+
       const settled = await settlePaidOrderInner(session, order);
-      await markSettlementDone(session.reference);
+
+      // 5. completion marker — written only after the durable steps
+      //    succeeded; order_id PRIMARY KEY enforces the once-only
+      //    settlement invariant at the database level.
+      const markerId = await tbCreate("paynow_order_settled", {
+        order_id: order.id,
+        reference: session.reference,
+        completed_at: nowIso(),
+      });
+
+      if (markerId != null) {
+        // 5a. this worker is the authoritative settlement → the
+        //     settlement side effects (seller notification, order:pay
+        //     audit, finance order.paid) are emitted by the marker's
+        //     owner ONLY — escrow funding and notification happen exactly
+        //     once per order.
+        await ensureSellerNotification(order);
+        await ensureOrderPayAudit(order, session);
+        await fireOrderPaid(order, session);
+        await markSettlementDone(session.reference, claim.token);
+        return settled;
+      }
+
+      // 5b. marker lost — the order completed under another reference.
+      const markerNow = await getOrderSettled(order.id);
+      if (markerNow && markerNow.reference === session.reference) {
+        // same payment completed by a concurrent worker — converged, not
+        // duplicated: complete any side effect the winner's crash left
+        // missing (notification / audit / finance event — the finance
+        // service's fundEscrow is per-order idempotent, so a repeated
+        // order.paid delivery is exactly the convergence the events
+        // surface is designed for; R2 §2 mandatory case).
+        await ensureSellerNotification(order);
+        await ensureOrderPayAudit(order, session);
+        await fireOrderPaid(order, session);
+        await markSettlementDone(session.reference, claim.token);
+        return settled;
+      }
+      if (markerNow) {
+        // distinct reference genuinely paid twice — exception path.
+        await recordDuplicatePayment(session, order, markerNow);
+        return settled;
+      }
+      // transient store failure on the marker insert — leave the claim
+      // pending (fresh lease), the recovery sweep retries.
       return settled;
     } catch (err) {
-      // Leave the claim pending: it goes stale after CLAIM_FRESH_MS and
-      // the reconcile sweep (or a repeat webhook/poll) recovers it.
+      // Leave the claim pending for the recovery lane, but EXPIRE the
+      // lease immediately: this claimant has acknowledged the failure (the
+      // error is recorded below), so there is no in-flight work to protect
+      // — the next sweep or a repeat webhook can take over at once instead
+      // of waiting out the full lease window.
       const row = await getSettlementByReference(session.reference);
-      if (row && row.status === "pending") {
+      if (row && !isTerminalStatus(row.status)) {
         await tbPatch("paynow_settlements", row.id, {
           last_error: String((err as Error)?.message ?? err).slice(0, 200),
+          lease_expires: new Date(Date.now() - 1000).toISOString().replace(/\.\d+Z$/, "Z"),
           updated_at: nowIso(),
         });
       }
@@ -406,7 +623,11 @@ async function settlePaidOrderInner(
     if (!patched) throw new Error("orders patch failed");
   }
 
-  // payments row (skip when this reference was already recorded)
+  // payments row — idempotent at the DB level (partial UNIQUE index on
+  // non-empty reference, R2 §3): the list-check is the fast path, the
+  // index is the cross-process guarantee. A failed insert that turns out
+  // to be an already-recorded reference converges; anything else is a
+  // genuine failure the recovery lane will retry.
   const existing = await tbList("payments", {
     [`filter[order_id][$eq]`]: order.id,
     limit: 50,
@@ -422,55 +643,28 @@ async function settlePaidOrderInner(
       reference: session.reference,
       created_at: now,
     });
-    if (payId == null) throw new Error("payments insert failed");
+    if (payId == null) {
+      // unique-constraint convergence (another process recorded this
+      // reference) is success; a real store failure is an error.
+      const recheck = await tbList("payments", {
+        [`filter[reference][$eq]`]: session.reference,
+        limit: 1,
+      });
+      if (recheck.length === 0) throw new Error("payments insert failed");
+    }
   }
 
-  // seller notification (dedup by link+title — crash/retry safe)
-  const priorNotes = await tbList("notifications", {
-    "filter[link][$eq]": `#/orders/${order.id}`,
-    "filter[title][$eq]": "Payment received",
-    limit: 1,
-  });
-  if (priorNotes.length === 0) {
-    const noteId = await tbCreate("notifications", {
-      user: order.seller_user,
-      type: "order",
-      title: "Payment received",
-      body: `${order.auction_title} — US$${order.final_price}. Dispatch within 3 days (SLA).`,
-      link: `#/orders/${order.id}`,
-      read: 0,
-      created_at: now,
-    });
-    if (noteId == null) throw new Error("notification insert failed");
-  }
+  return toOrderRow(await tbGet("orders", order.id));
+}
 
-  // audit trail (dedup by action+entity — one order:pay row per order)
-  const priorAudits = await tbList("audit_events", {
-    "filter[action][$eq]": "order:pay",
-    "filter[entity][$eq]": "orders",
-    "filter[entity_id][$eq]": order.id,
-    limit: 1,
-  });
-  if (priorAudits.length === 0) {
-    const auditId = await tbCreate("audit_events", {
-      user: order.buyer_user,
-      action: "order:pay",
-      entity: "orders",
-      entity_id: order.id,
-      source: "web",
-      payload: JSON.stringify({
-        method: session.method,
-        reference: session.reference,
-        gateway: "paynow",
-      }),
-      created_at: now,
-    });
-    if (auditId == null) throw new Error("audit insert failed");
-  }
+// ── post-marker side effects (emitted by the marker owner only) ──────
 
-  // Finance (12-b parity with the engine's order:pay): fund escrow for this
-  // payment — item price + the auction's shipping fee. Fire-and-forget; the
-  // finance 60s sweep backfills if this call is missed.
+/** Finance order.paid — the shipping amount needs the auction row first.
+ *  Fire-and-forget semantics are preserved by the 2s timeout + swallowed
+ *  errors inside financeEvent; the finance service funds escrow per-order
+ *  idempotently (repeated deliveries converge — R2 §2), and its 60s sweep
+ *  backfills any delivery lost to a crash. */
+async function fireOrderPaid(order: OrderRow, session: PaynowSessionRow): Promise<void> {
   const auction = await tbGet("auctions", order.auction_id).catch(() => null);
   financeEvent("order.paid", {
     orderId: order.id,
@@ -481,11 +675,66 @@ async function settlePaidOrderInner(
     method: `paynow-${session.method}`,
     reference: session.reference,
   });
-
-  return toOrderRow(await tbGet("orders", order.id));
 }
 
-// ── reference + redirect helpers ──────────────────────────────────────
+/** Seller notification — "Payment received … dispatch within 3 days".
+ *  Dedup by link+title per order: one notification per order, ever. */
+async function ensureSellerNotification(order: OrderRow): Promise<void> {
+  const priorNotes = await tbList("notifications", {
+    "filter[link][$eq]": `#/orders/${order.id}`,
+    "filter[title][$eq]": "Payment received",
+    limit: 1,
+  });
+  if (priorNotes.length > 0) return;
+  const noteId = await tbCreate("notifications", {
+    user: order.seller_user,
+    type: "order",
+    title: "Payment received",
+    body: `${order.auction_title} — US$${order.final_price}. Dispatch within 3 days (SLA).`,
+    link: `#/orders/${order.id}`,
+    read: 0,
+    created_at: nowIso(),
+  });
+  if (noteId == null) {
+    // a concurrent worker's notification landed between check and insert —
+    // converge (verify) instead of failing the settlement
+    const recheck = await tbList("notifications", {
+      "filter[link][$eq]": `#/orders/${order.id}`,
+      "filter[title][$eq]": "Payment received",
+      limit: 1,
+    });
+    if (recheck.length === 0) throw new Error("notification insert failed");
+  }
+}
+
+/** order:pay audit row — dedup by action+entity: one per order. */
+async function ensureOrderPayAudit(
+  order: OrderRow,
+  session: PaynowSessionRow,
+): Promise<void> {
+  const priorAudits = await tbList("audit_events", {
+    "filter[action][$eq]": "order:pay",
+    "filter[entity][$eq]": "orders",
+    "filter[entity_id][$eq]": order.id,
+    limit: 1,
+  });
+  if (priorAudits.length > 0) return;
+  await tbCreate("audit_events", {
+    user: order.buyer_user,
+    action: "order:pay",
+    entity: "orders",
+    entity_id: order.id,
+    source: "web",
+    payload: JSON.stringify({
+      method: session.method,
+      reference: session.reference,
+      gateway: "paynow",
+    }),
+    created_at: nowIso(),
+  });
+}
+
+// ── reference + redirect helpers ──────────────────────────────────
 
 /** Merchant reference, e.g. TS-ORDR13-1760879823001 (order id + epoch ms). */
 export function makeReference(orderId: number): string {
