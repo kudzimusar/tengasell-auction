@@ -64,7 +64,9 @@ export interface DbState {
   gatewayPolls: Map<string, number>;
   financeEvents: Record<string, unknown>[];
   /** One-shot failure switches for crash simulation. */
-  failOnce: { paymentsInsert?: boolean; orderPatch?: boolean };
+  failOnce: { paymentsInsert?: boolean; orderPatch?: boolean; notificationInsert?: boolean };
+  /** Persistent failure switches — simulated outages / unrecoverable states. */
+  failAlways: { notificationInsert?: boolean };
   calls: { method: string; url: string; body?: string }[];
 }
 
@@ -106,6 +108,7 @@ export function createDb(seeds?: { orders?: OrderSeed[]; sessions?: SessionSeed[
       notifications: [],
       audit_events: [],
       paynow_settlements: [],
+      paynow_order_settled: [],
       auctions: [{ id: 1, shipping_fee: 0 }],
     },
     users: new Set(["buyer1", "seller1", "mallory", "buyer2"]),
@@ -114,6 +117,7 @@ export function createDb(seeds?: { orders?: OrderSeed[]; sessions?: SessionSeed[
     gatewayPolls: new Map(),
     financeEvents: [],
     failOnce: {},
+    failAlways: {},
     calls: [],
   };
   for (const o of seeds?.orders ?? []) {
@@ -263,13 +267,48 @@ export function installFetchMock(db: DbState): void {
         const dup = table.some((r) => r.reference === row.reference);
         if (dup) return jsonRes({ error: "unique violation" }, 409);
       }
+      // R2 §2/§3 — DB-enforced uniqueness mirrors (migration U1000000008):
+      //   · paynow_order_settled: order_id PRIMARY KEY + UNIQUE(reference)
+      //     — the order-level settlement invariant.
+      //   · payments: partial UNIQUE index on non-empty reference
+      //     (classic-method rows keep the '' default, outside the index).
+      if (collection === "paynow_order_settled") {
+        const dupOrder = table.some((r) => Number(r.order_id) === Number(row.order_id));
+        const dupRef = table.some((r) => r.reference === row.reference);
+        if (dupOrder || dupRef) return jsonRes({ error: "unique violation" }, 409);
+      }
+      if (collection === "payments") {
+        const ref = row.reference;
+        if (typeof ref === "string" && ref !== "") {
+          const dup = table.some((r) => r.reference === ref);
+          if (dup) return jsonRes({ error: "unique violation" }, 409);
+        }
+      }
       if (collection === "payments" && db.failOnce.paymentsInsert) {
         db.failOnce.paymentsInsert = false;
         return jsonRes({ error: "boom" }, 500);
       }
+      if (collection === "notifications") {
+        // persistent outage switch, then one-shot crash switch
+        if (db.failAlways.notificationInsert) return jsonRes({ error: "boom" }, 500);
+        if (db.failOnce.notificationInsert) {
+          db.failOnce.notificationInsert = false;
+          return jsonRes({ error: "boom" }, 500);
+        }
+      }
       const id = table.reduce((m, r) => Math.max(m, Number(r.id) ?? 0), 0) + 1;
       table.push({ ...row, id });
       return jsonRes({ ids: [id] });
+    }
+
+    if (method === "DELETE" && idStr) {
+      // Claim takeover is DELETE + re-INSERT on the UNIQUE(reference) row —
+      // the unique index is the compare-and-swap arbiter. A missing row
+      // answers 404 so a racing taker can tell it lost.
+      const idx = table.findIndex((r) => String(r.id) === idStr);
+      if (idx === -1) return jsonRes({ error: "not found" }, 404);
+      table.splice(idx, 1);
+      return jsonRes({ ok: true });
     }
 
     if (method === "PATCH" && idStr) {
@@ -303,6 +342,16 @@ export const OLD = new Date(Date.now() - 4 * 60 * 60 * 1000)
 
 /** Timestamp a few seconds old — a "fresh" settlement claim (< 120s). */
 export const FRESH = new Date(Date.now() - 5 * 1000)
+  .toISOString()
+  .replace(/\.\d+Z$/, "Z");
+
+/** A live claim lease — expiry ~2 minutes in the future (> CLAIM_FRESH_MS). */
+export const FRESH_LEASE = new Date(Date.now() + 2 * 60 * 1000)
+  .toISOString()
+  .replace(/\.\d+Z$/, "Z");
+
+/** Timestamp ~7 days old — paid-but-unsettled far beyond the 48h SLA. */
+export const WEEK_OLD = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
   .toISOString()
   .replace(/\.\d+Z$/, "Z");
 
