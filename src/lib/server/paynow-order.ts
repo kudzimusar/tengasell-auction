@@ -1,20 +1,5 @@
-// Tengasell × Paynow order glue — server-side only.
-//
-// Shared helpers for the /api/paynow/* routes: user authentication against
-// the TrailBase auth API (mirrors the trade engine's resolveIdentity),
-// session-row loading from the paynow_sessions table, and the order
-// settlement that MIRRORS the trade engine's `order:pay` handler exactly:
-//   · orders row → status "paid", paid_at, updated_at
-//   · payments row insert { order_id, user, method, amount, status:
-//     "settled", reference }
-//   · notifications insert for the seller ("Payment received … dispatch
-//     within 3 days (SLA)")
-//   · audit_events insert (action "order:pay", source "web")
-//   · finance "order.paid" event (fire-and-forget — same shape the trade
-//     engine sends; the finance 60s sweep backfills if it is missed)
-
 import { randomBytes } from "node:crypto";
-import { tbCreate, tbDelete, tbGet, tbList, tbPatch, nowIso } from "./trailbase-admin";
+import { tbCreate, tbGet, tbList, tbPatch, nowIso } from "./trailbase-admin";
 import { isMockMode } from "./paynow";
 
 const TRAILBASE = process.env.TRAILBASE_URL ?? "http://localhost:3001";
@@ -73,15 +58,25 @@ export interface PaynowSessionRow {
 /** paynow_settlements row — the durable settlement journal (R3). */
 export interface SettlementRow {
   id: number;
-  reference: string; // UNIQUE — the atomic claim key
+  reference: string; // UNIQUE — one journal row per reference
   order_id: number;
   status: string; // pending | done | duplicate_payment | superseded | orphaned
-  attempts: number;
-  claim_token: string | null; // lease owner (null = pre-R2 row = expired lease)
-  lease_expires: string | null; // ISO instant the claim may be taken over
+  attempts: number; // = current claim epoch (takeover count + 1)
+  claim_token: string | null; // legacy R2 column — evidence mirror, unused by the protocol
+  lease_expires: string | null; // legacy R2 column — evidence mirror, unused by the protocol
   last_error: string | null;
   created_at: string;
   updated_at: string;
+}
+
+/** paynow_settlement_claims row — the append-only claim ledger (R3 §3). */
+export interface ClaimRow {
+  id: number;
+  reference: string;
+  epoch: number; // monotonic takeover count; current claim = max epoch
+  claim_token: string; // random lease owner identity
+  lease_expires: string; // ISO instant this claim may be superseded
+  created_at: string;
 }
 
 /** paynow_order_settled row — the authoritative order-level marker (§2). */
@@ -106,6 +101,20 @@ export function toSettlementRow(
     last_error: r.last_error != null ? String(r.last_error) : null,
     created_at: String(r.created_at ?? ""),
     updated_at: String(r.updated_at ?? ""),
+  };
+}
+
+export function toClaimRow(
+  r: Record<string, unknown> | null,
+): ClaimRow | null {
+  if (!r) return null;
+  return {
+    id: Number(r.id ?? 0),
+    reference: String(r.reference ?? ""),
+    epoch: Number(r.epoch ?? 0),
+    claim_token: String(r.claim_token ?? ""),
+    lease_expires: String(r.lease_expires ?? ""),
+    created_at: String(r.created_at ?? ""),
   };
 }
 
@@ -261,31 +270,49 @@ export async function patchSession(
   return { ...session, ...patch, updated_at: nowIso() };
 }
 
-// ── settlement journal (durable idempotency — R3) ─────────────────────
+// ── settlement journal + claim ledger (durable idempotency — R3) ─────
 //
-// The journal row is the atomic claim + completion record for settling a
-// paid session. `reference` is UNIQUE in SQLite: the first insert wins and
-// every later caller (webhook, return-page poll, reconcile sweep — in any
-// process) can see whether settlement is in flight (pending), complete
-// (done), or a duplicate that was routed to the exception path
-// (duplicate_payment). An in-process Set is kept only as a fast
-// same-process guard — correctness never depends on it.
+// Two append-friendly stores arbitrate settlement, and NOTHING is ever
+// deleted:
 //
-// ── claim leases (R2 §3) ─────────────────────────────────────────────
+//   · paynow_settlements journal — one row per reference (UNIQUE), the
+//     durable state/evidence record: status pending/done/duplicate_payment/
+//     superseded/orphaned, attempts, last_error. Every later caller
+//     (webhook, return-page poll, reconcile sweep — in any process) reads
+//     the state and can see whether settlement is in flight, complete, or
+//     an already-classified duplicate.
 //
-// Every claim carries a random `claim_token` and a `lease_expires`
-// instant. Claim takeover is DB-arbitrated compare-and-swap: the stale row
-// is DELETED by id and re-INSERTED with the new token — the UNIQUE
-// (reference) index serializes the insert, so of two racing takeovers
-// exactly one wins; the loser re-reads the row and sees a fresh lease it
-// must respect. Completion writes are token-checked: a stale worker that
-// resumes after losing its lease can never overwrite a newer claimant's
-// completed work. Rows with a NULL token (pre-R2) are treated as expired
-// leases — takeover-eligible, identical to the previous staleness rule.
+//   · paynow_settlement_claims ledger — append-only claim epochs (R3 §3).
+//     The claim for a reference is INSERTed with the next epoch number;
+//     UNIQUE(reference, epoch) is the database-atomic compare-and-swap:
+//     racing claimants (fresh acquisition OR expired-lease takeover)
+//     insert the same epoch and exactly one wins. The current claimant is
+//     the row with the highest epoch; a claim is fresh while its
+//     lease_expires is in the future.
+//
+//   · paynow_order_settled marker (R3 §4) — order_id PRIMARY KEY. The
+//     marker INSERT is the atomic order-level settlement arbitration and
+//     happens BEFORE any financially significant write. Fencing is
+//     therefore structural, not advisory: an expired worker cannot insert
+//     a second authoritative settlement (marker PK), cannot insert a
+//     second payments row for its reference (partial UNIQUE index), and a
+//     losing distinct reference is routed to the duplicate-payment
+//     exception path with its gateway evidence preserved.
+//
+//   The in-process Set is only a fast same-process guard — correctness
+//   never depends on it.
 
 /** Journal claims older than this are considered abandoned (claimant
- *  crashed mid-settlement) and may be taken over by any caller. */
-const CLAIM_FRESH_MS = 120_000;
+ *  crashed mid-settlement) and may be taken over by any caller. Production
+ *  default: 120s. The PAYNOW_CLAIM_LEASE_MS env override exists for the
+ *  isolated real-service drill harness (short-lease races) — it is never
+ *  set by the application itself. */
+function claimLeaseMs(): number {
+  const v = Number(process.env.PAYNOW_CLAIM_LEASE_MS);
+  if (Number.isFinite(v) && v >= 250 && v <= 60 * 60 * 1000) return v;
+  return 120_000;
+}
+const CLAIM_FRESH_MS = claimLeaseMs();
 
 /** In-process settle guard — fast path only (see journal above). */
 const settling = new Set<number>();
@@ -294,16 +321,30 @@ function newClaimToken(): string {
   return randomBytes(16).toString("hex");
 }
 
-function isLeaseFresh(row: SettlementRow): boolean {
-  // NULL lease (pre-R2 row) = expired: takeover-eligible.
-  if (!row.claim_token || !row.lease_expires) return false;
-  const t = Date.parse(row.lease_expires);
-  return Number.isFinite(t) && t > Date.now();
+function futureIso(ms: number): string {
+  return new Date(Date.now() + ms).toISOString().replace(/\.\d+Z$/, "Z");
 }
 
 function isTerminalStatus(status: string): boolean {
   return status === "done" || status === "duplicate_payment" ||
     status === "superseded" || status === "orphaned";
+}
+
+/** The current claim for a reference — the highest-epoch ledger row. */
+export async function latestClaim(
+  reference: string,
+): Promise<ClaimRow | null> {
+  const rows = await tbList("paynow_settlement_claims", {
+    "filter[reference][$eq]": reference,
+    order: "-epoch",
+    limit: 1,
+  });
+  return toClaimRow(rows[0] ?? null);
+}
+
+function isClaimLeaseFresh(claim: ClaimRow): boolean {
+  const t = Date.parse(claim.lease_expires);
+  return Number.isFinite(t) && t > Date.now();
 }
 
 export async function getSettlementByReference(
@@ -329,86 +370,97 @@ export async function getOrderSettled(
   return toOrderSettledRow(rows[0] ?? null);
 }
 
+/** A claim this worker successfully acquired. */
+interface SettlementClaim {
+  token: string;
+  epoch: number;
+  /** Ledger row id — used to expire our own lease on failure. */
+  claimRowId: number;
+}
+
 /**
  * Acquire (or take over) the settlement claim for a reference.
  *
- * The UNIQUE(reference) index is the arbiter — this is compare-and-swap,
- * not a read-then-write: on takeover the stale row is deleted and
- * re-inserted with a fresh token, and the insert itself decides the
- * winner. Returns the winning token, or null when another claimant owns
- * the settlement (fresh lease / terminal state / store failure — all
- * fail closed: no claim, no settle).
+ * The claim is one append-only ledger row: (reference, epoch) is UNIQUE,
+ * so the INSERT itself is the database-atomic compare-and-swap. Racing
+ * workers — whether claiming a fresh reference or taking over an
+ * expired lease — insert the same epoch and exactly one wins; the loser
+ * fails closed (no claim, no settle).
+ *
+ * ACL-clean by construction (R3 §3): the protocol uses only CREATE,
+ * READ and UPDATE — never DELETE, so it operates within the exact
+ * permissions committed for the journal/ledger tables and never
+ * destroys payment evidence.
+ *
+ * Returns the claim, or null when another claimant owns the settlement
+ * (fresh lease / terminal state / store failure — all fail closed).
  */
 async function acquireClaim(
   session: PaynowSessionRow,
-): Promise<{ token: string; attempts: number } | null> {
+): Promise<SettlementClaim | null> {
   const journal = await getSettlementByReference(session.reference);
   if (journal && isTerminalStatus(journal.status)) return null;
 
+  // Journal bootstrap — the durable evidence row. A failed insert
+  // (another worker created it, or a transient store error) is tolerated:
+  // the ledger CAS + marker arbitration below are the authority, and the
+  // reconcile safety net backfills a missing row.
+  if (!journal) {
+    await tbCreate("paynow_settlements", {
+      reference: session.reference,
+      order_id: session.order_id,
+      status: "pending",
+      attempts: 0,
+      created_at: nowIso(),
+      updated_at: nowIso(),
+    }).catch(() => undefined);
+  }
+
+  const current = await latestClaim(session.reference);
+  if (current && isClaimLeaseFresh(current)) return null; // active claimant — let it finish
+
+  // The claim: INSERT (reference, epoch+1, token, lease). UNIQUE
+  // (reference, epoch) arbitrates — exactly one of any racing claimants
+  // or takers succeeds; everyone else fails closed.
+  const epoch = (current?.epoch ?? 0) + 1;
   const token = newClaimToken();
-  const lease = new Date(Date.now() + CLAIM_FRESH_MS)
-    .toISOString()
-    .replace(/\.\d+Z$/, "Z");
-  const now = nowIso();
-
-  // 1. first acquisition — the INSERT decides (UNIQUE reference)
-  const id = await tbCreate("paynow_settlements", {
+  const claimRowId = await tbCreate("paynow_settlement_claims", {
     reference: session.reference,
-    order_id: session.order_id,
-    status: "pending",
-    attempts: journal?.attempts ?? 1,
+    epoch,
     claim_token: token,
-    lease_expires: lease,
-    created_at: now,
-    updated_at: now,
+    lease_expires: futureIso(CLAIM_FRESH_MS),
+    created_at: nowIso(),
   });
-  if (id != null) return { token, attempts: journal?.attempts ?? 1 };
+  if (claimRowId == null) return null;
 
-  // 2. insert lost — someone holds the reference (or a transient store
-  //    failure). Distinguish by re-reading the row.
-  const held = await getSettlementByReference(session.reference);
-  if (!held) return null; // store failure — no claim, no settle (fail closed)
-  if (isTerminalStatus(held.status)) return null;
-  if (isLeaseFresh(held)) return null; // active claimant — let it finish
-
-  // 3. stale claim — take over: DELETE + re-INSERT; the unique index
-  //    arbitrates between concurrent takers (the loser's INSERT fails).
-  const deleted = await tbDelete("paynow_settlements", held.id);
-  if (!deleted) return null; // row was replaced mid-takeover — re-read next call
-  const retakeToken = newClaimToken();
-  const retakeLease = new Date(Date.now() + CLAIM_FRESH_MS)
-    .toISOString()
-    .replace(/\.\d+Z$/, "Z");
-  const retaken = await tbCreate("paynow_settlements", {
-    reference: session.reference,
-    order_id: session.order_id,
-    status: "pending",
-    attempts: (held.attempts ?? 1) + 1,
-    claim_token: retakeToken,
-    lease_expires: retakeLease,
-    last_error: held.last_error ?? null,
-    created_at: held.created_at ?? nowIso(),
-    updated_at: nowIso(),
-  });
-  if (retaken == null) return null; // another taker won the race
-  return { token: retakeToken, attempts: (held.attempts ?? 1) + 1 };
+  // Journal bookkeeping (evidence only — the ledger is the lease authority).
+  const row = journal ?? (await getSettlementByReference(session.reference));
+  if (row && !isTerminalStatus(row.status)) {
+    await tbPatch("paynow_settlements", row.id, {
+      attempts: epoch,
+      updated_at: nowIso(),
+    }).catch(() => undefined);
+  }
+  return { token, epoch, claimRowId };
 }
 
-/** Complete the journal for a reference — token-checked: a stale worker
- *  (lost its lease to a newer claimant) must NOT overwrite their result. */
+/** Complete the journal for a reference — fenced by the claim ledger: a
+ *  worker that lost its lease to a newer claimant (higher epoch, fresh
+ *  token) must NOT overwrite their result. */
 async function markSettlementDone(
   reference: string,
-  token: string | null,
+  claim: SettlementClaim,
 ): Promise<void> {
   const row = await getSettlementByReference(reference);
   if (!row || isTerminalStatus(row.status)) return;
-  if (token != null && row.claim_token != null && row.claim_token !== token) {
-    // A newer claimant owns the row — its own completion is authoritative.
+  const current = await latestClaim(reference);
+  if (current && current.claim_token !== claim.token) {
+    // A newer claimant owns the reference — its own completion is
+    // authoritative.
     return;
   }
   await tbPatch("paynow_settlements", row.id, {
     status: "done",
-    claim_token: token,
     updated_at: nowIso(),
   });
 }
@@ -463,22 +515,30 @@ async function recordDuplicatePayment(
  * The payments row records the gateway path (method "paynow-{method}")
  * with the TS-ORDR reference.
  *
- * Idempotency is DURABLE and now also ORDER-LEVEL (R2 §2/§3):
- *   · the paynow_settlements journal row (UNIQUE on reference) is claimed
- *     with a random token + lease before any write — compare-and-swap via
- *     the unique index, so concurrent webhook / poll / sweep workers in
- *     any process converge on exactly one claimant;
+ * Idempotency is DURABLE, ORDER-LEVEL, and arbitrated BEFORE any
+ * financially significant write (R3 §3/§4):
+ *   · the claim ledger (paynow_settlement_claims, UNIQUE(reference,
+ *     epoch)) is claimed first — database-atomic compare-and-swap, so
+ *     concurrent webhook / poll / sweep workers in any process converge
+ *     on exactly one claimant per epoch;
+ *   · the ORDER-LEVEL ARBITRATION comes next and BEFORE the order
+ *     transition, the payments row, the notification, the audit or any
+ *     finance emission: the paynow_order_settled marker insert
+ *     (order_id PRIMARY KEY) is the single atomic decision that makes a
+ *     settlement authoritative. The winner performs the settlement
+ *     steps; a losing DISTINCT reference never reaches a financially
+ *     significant write — it is routed straight to the durable
+ *     duplicate-payment exception path with its gateway evidence
+ *     preserved (journal status + audit row + finance exception event);
  *   · the durable steps (order transition, payments row) are
- *     individually idempotent, so crash-recovery replays them without
- *     double-writing;
- *   · the paynow_order_settled marker (order_id PRIMARY KEY) is inserted
- *     only AFTER the steps succeed — the DB-enforced invariant that an
- *     order settles exactly once. Only the marker's owner fires the
- *     finance order.paid event, so escrow is funded exactly once;
- *   · a second, distinct successful gateway reference finds the marker
- *     occupied and is routed to the durable duplicate-payment exception
- *     path (journal status + audit + finance exception event) — evidence
- *     preserved, no second settlement, no second escrow funding.
+ *     individually idempotent per reference, so crash-recovery replays
+ *     them without double-writing; a crash AFTER the marker but BEFORE
+ *     the steps leaves the order un-paid (dispatch safely blocked) and
+ *     heals through the journal-driven recovery lane;
+ *   · only the marker's owner fires the finance order.paid event, so
+ *     escrow is funded exactly once (the finance service is per-order
+ *     idempotent besides);
+ *   · every repeat webhook / poll / sweep converges on the same state.
  */
 export async function settlePaidOrder(
   session: PaynowSessionRow,
@@ -524,82 +584,82 @@ export async function settlePaidOrder(
 
   settling.add(session.order_id);
   try {
-    // 3. DB-arbitrated claim: UNIQUE(reference) + lease — exactly one
+    // 3. DB-arbitrated claim (epoch CAS on the ledger) — exactly one
     //    claimant wins, in this process or any other.
     const claim = await acquireClaim(session);
     if (!claim) return order; // another claimant owns it — fail closed
 
     try {
-      // 4. order-level marker pre-check: a confirmed payment arriving for
-      //    an order that is already authoritatively settled is routed to
-      //    the duplicate-payment exception path BEFORE any write (no
-      //    second payments row, no second notification).
-      const markerBefore = await getOrderSettled(order.id);
-      if (markerBefore && markerBefore.reference !== session.reference) {
-        await recordDuplicatePayment(session, order, markerBefore);
-        return order;
-      }
-
-      const settled = await settlePaidOrderInner(session, order);
-
-      // 5. completion marker — written only after the durable steps
-      //    succeeded; order_id PRIMARY KEY enforces the once-only
-      //    settlement invariant at the database level.
+      // 4. ★ ORDER-LEVEL ARBITRATION BEFORE ANY FINANCIALLY SIGNIFICANT
+      //    WRITE (R3 §4). The marker insert (order_id PRIMARY KEY) is the
+      //    atomic single decision that makes this settlement authoritative:
+      //    of any racing workers — same reference or distinct references —
+      //    exactly one can ever insert it.
       const markerId = await tbCreate("paynow_order_settled", {
         order_id: order.id,
         reference: session.reference,
         completed_at: nowIso(),
       });
 
-      if (markerId != null) {
-        // 5a. this worker is the authoritative settlement → the
-        //     settlement side effects (seller notification, order:pay
-        //     audit, finance order.paid) are emitted by the marker's
-        //     owner ONLY — escrow funding and notification happen exactly
-        //     once per order.
-        await ensureSellerNotification(order);
-        await ensureOrderPayAudit(order, session);
-        await fireOrderPaid(order, session);
-        await markSettlementDone(session.reference, claim.token);
-        return settled;
+      if (markerId == null) {
+        // Lost the arbitration — read the winner and route by reference.
+        const winner = await getOrderSettled(order.id);
+        if (winner && winner.reference === session.reference) {
+          // 4a. concurrent worker on the SAME reference — converged, not
+          //     duplicated: complete any step the winner's crash left
+          //     missing (each is idempotent per reference — order patch,
+          //     payments unique index, dedup'd notification/audit, and
+          //     the finance service's per-order idempotent fundEscrow).
+          const settled = await settlePaidOrderInner(session, order);
+          await ensureSellerNotification(order);
+          await ensureOrderPayAudit(order, session);
+          await fireOrderPaid(order, session);
+          await markSettlementDone(session.reference, claim);
+          return settled;
+        }
+        if (winner) {
+          // 4b. distinct reference genuinely paid twice — durable
+          //     exception path BEFORE any ordinary financial write for
+          //     this reference: evidence preserved, no second settled
+          //     payments row, no second escrow funding, finance receives
+          //     the actionable duplicate-payment exception.
+          await recordDuplicatePayment(session, order, winner);
+          return order;
+        }
+        // 4c. transient store failure on the marker insert — leave the
+        //     claim pending (fresh lease), the recovery sweep retries.
+        return order;
       }
 
-      // 5b. marker lost — the order completed under another reference.
-      const markerNow = await getOrderSettled(order.id);
-      if (markerNow && markerNow.reference === session.reference) {
-        // same payment completed by a concurrent worker — converged, not
-        // duplicated: complete any side effect the winner's crash left
-        // missing (notification / audit / finance event — the finance
-        // service's fundEscrow is per-order idempotent, so a repeated
-        // order.paid delivery is exactly the convergence the events
-        // surface is designed for; R2 §2 mandatory case).
-        await ensureSellerNotification(order);
-        await ensureOrderPayAudit(order, session);
-        await fireOrderPaid(order, session);
-        await markSettlementDone(session.reference, claim.token);
-        return settled;
-      }
-      if (markerNow) {
-        // distinct reference genuinely paid twice — exception path.
-        await recordDuplicatePayment(session, order, markerNow);
-        return settled;
-      }
-      // transient store failure on the marker insert — leave the claim
-      // pending (fresh lease), the recovery sweep retries.
+      // 5. WON the order-level arbitration → the settlement steps.
+      //    (order transition + payments row — idempotent per reference;
+      //    a crash after this point heals through the recovery lane,
+      //    which re-enters at step 4a.)
+      const settled = await settlePaidOrderInner(session, order);
+
+      // 6. side effects — emitted by the marker's owner ONLY: one seller
+      //    notification, one order:pay audit, one finance order.paid (escrow
+      //    funded exactly once per order).
+      await ensureSellerNotification(order);
+      await ensureOrderPayAudit(order, session);
+      await fireOrderPaid(order, session);
+      await markSettlementDone(session.reference, claim);
       return settled;
     } catch (err) {
-      // Leave the claim pending for the recovery lane, but EXPIRE the
-      // lease immediately: this claimant has acknowledged the failure (the
-      // error is recorded below), so there is no in-flight work to protect
-      // — the next sweep or a repeat webhook can take over at once instead
-      // of waiting out the full lease window.
+      // Leave the claim for the recovery lane, but EXPIRE this claim's
+      // lease immediately: the claimant has acknowledged the failure (the
+      // error is recorded on the journal), so there is no in-flight work
+      // to protect — the next sweep or a repeat webhook can take over at
+      // once instead of waiting out the full lease window.
+      await tbPatch("paynow_settlement_claims", claim.claimRowId, {
+        lease_expires: new Date(Date.now() - 1000).toISOString().replace(/\.\d+Z$/, "Z"),
+      }).catch(() => undefined);
       const row = await getSettlementByReference(session.reference);
       if (row && !isTerminalStatus(row.status)) {
         await tbPatch("paynow_settlements", row.id, {
           last_error: String((err as Error)?.message ?? err).slice(0, 200),
-          lease_expires: new Date(Date.now() - 1000).toISOString().replace(/\.\d+Z$/, "Z"),
           updated_at: nowIso(),
-        });
+        }).catch(() => undefined);
       }
       console.error("[paynow/settle]", err);
       return order;
