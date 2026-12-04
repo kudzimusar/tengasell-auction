@@ -19,6 +19,7 @@ import {
   freshModules,
   OLD,
   FRESH,
+  FRESH_LEASE,
   count,
   type DbState,
   type SessionSeed,
@@ -121,8 +122,11 @@ describe("R3 — durable settlement", () => {
     expect(journal()?.status).toBe("pending");
     expect(String(journal()?.last_error)).toContain("payments insert failed");
 
-    // 120s pass (the claim goes stale) — emulate by ageing the journal row:
+    // 120s pass (the claim's lease expires) — emulate by ageing the
+    // journal row's lease (R2 §3: takeover is lease-driven, not
+    // updated_at-driven):
     db.rows.paynow_settlements[0].updated_at = OLD;
+    db.rows.paynow_settlements[0].lease_expires = OLD;
 
     const recovery = await loadRecovery();
     const result = await recovery();
@@ -149,7 +153,8 @@ describe("R3 — durable settlement", () => {
   });
 
   it("a FRESH pending claim (another process actively settling) blocks duplicate writes", async () => {
-    // Another worker just claimed the settlement seconds ago.
+    // Another worker just claimed the settlement seconds ago — its lease
+    // is still live (R2 §3: freshness is the claim lease, not updated_at).
     db.rows.paynow_settlements = [
       {
         id: 1,
@@ -157,6 +162,8 @@ describe("R3 — durable settlement", () => {
         order_id: 11,
         status: "pending",
         attempts: 1,
+        claim_token: "holder-token",
+        lease_expires: FRESH_LEASE,
         last_error: null,
         created_at: FRESH,
         updated_at: FRESH,
