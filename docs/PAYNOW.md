@@ -202,3 +202,42 @@ Two points where a local run can silently diverge from CI:
 - Use `npm ci`, not `bun install`: `package-lock.json` pins the `next`
   version CI builds with; a `bun.lock`-resolved tree can carry a different
   `next` minor and is not what the lane verifies.
+
+---
+
+## 8. The security suite — running it locally
+
+The Paynow payment plane is pinned by a negative-test suite: **60 adversarial
+cases in 7 files** under `tests/paynow/` (vitest, node environment). The
+suite ships its own emulators — an in-memory TrailBase records-API emulator
+and a Paynow gateway emulator installed on `global.fetch` (with
+UNIQUE-reference conflict semantics) — so it needs **no database, no network
+and no DOM**.
+
+What it pins — the R1–R7 remediation contract from
+TENGASELL-PAY-R1-SECURITY-01:
+
+| Req | Guard under test |
+| --- | --- |
+| R1 | poll access control — authentication, party visibility, cross-buyer 404, reference enumeration indistinguishable from unknown |
+| R2 | sweep fairness — cursor wrap past the batch limit; abandoned sessions cannot starve later paid ones |
+| R3 | durable settlement — journal claim/recovery; crash mid-settle completes exactly once; duplicate callbacks and cross-process races write one row |
+| R4 | gateway trust — amount cross-check (mismatch → disputed), pollurl allowlist (unsafe never stored/called), invalid hash 403 |
+| R5 | client recovery — paid only from an `ok:true` 2xx body; bounded transient-retry budget; 401 → sign-in state; pay button disabled in flight |
+| R6 | mock/live isolation — mock fails closed in production; sandbox approval 403 without credentials; `ALLOW_SIMULATED_PAYMENTS` engine gate |
+| R7 | return & privacy — per-order return URL normalization; no raw phone in the sandbox redirect; masked phone; minimal customer-safe DTO |
+
+Local run — the exact mirror of the blocking `paynow-security` CI lane:
+
+```bash
+npm ci --no-audit --no-fund
+npm install --no-save --no-audit --no-fund vitest@3.2.7
+npx vitest run
+# Test Files  7 passed (7)
+#      Tests  60 passed (60)
+```
+
+The runner is installed `--no-save` at the pinned version so the shared
+`package-lock.json` does not move for a dev-only tool — bun-based local
+development installs it the same way when working on the suite.
+
