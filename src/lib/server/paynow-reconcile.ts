@@ -46,7 +46,6 @@
 import { isMockMode, isSafeGatewayUrl, pollStatus } from "./paynow";
 import {
   getSettlementByReference,
-  getOrderSettled,
   patchSession,
   settlePaidOrder,
   toSessionRow,
@@ -332,9 +331,14 @@ export async function sweepSettlementRecovery(): Promise<RecoveryResult> {
   }
 
   // ── lane 2b — safety net: paid sessions with NO journal row at all ────
-  // (the settle attempt crashed before the claim insert, or the journal
+  // (the settle attempt crashed before the journal insert, or the journal
   // store was unreachable). Rotating batch, no age cutoff: every paid
-  // session is visited across rotations and journal-done rows exit early.
+  // session is visited across rotations and journal-exists rows exit early.
+  // With the R3 §4 marker-first arbitration, settlePaidOrder itself routes
+  // every marker-present case correctly: a same-reference marker (winner
+  // crashed before the steps) converges and heals, and a distinct-reference
+  // marker means this is a genuine second payment → durable
+  // duplicate-payment exception with the gateway evidence preserved.
   const netCursor = g.__tgsPaynowNetCursor ?? 0;
   const paidRows = await tbList("paynow_sessions", {
     "filter[status][$eq]": "paid",
@@ -347,11 +351,14 @@ export async function sweepSettlementRecovery(): Promise<RecoveryResult> {
     if (!session) continue;
     const journal = await getSettlementByReference(session.reference);
     if (journal) continue; // exists → any status → lane 2a owns/skips it
-    const marker = await getOrderSettled(session.order_id);
-    if (marker) continue; // order completed under another reference
-    // paid session with no journal and no marker — settle it now.
     const order = await settlePaidOrder(session);
-    if (order?.status === "paid") recovered += 1;
+    // count only genuine completions — a duplicate-payment exception
+    // routing (order already settled under another reference) is not a
+    // recovery, it is a durable classification of a second payment.
+    if (order?.status === "paid") {
+      const journalAfter = await getSettlementByReference(session.reference);
+      if (journalAfter?.status === "done") recovered += 1;
+    }
   }
   const netLastId = paidRows.length ? Number(paidRows[paidRows.length - 1]?.id ?? 0) : 0;
   g.__tgsPaynowNetCursor = paidRows.length < SWEEP_LIMIT ? 0 : netLastId;
