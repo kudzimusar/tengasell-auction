@@ -93,7 +93,11 @@ export function paymentEnvironment(): PaymentEnv {
   const raw = String(process.env.PAYMENT_ENV ?? "").trim().toLowerCase();
   if (raw === "production" || raw === "prod") return "production";
   if (raw === "staging") return "staging";
-  if (raw === "dev" || raw === "development") return "dev";
+  // Fail closed if a production-mode app is mistakenly labeled "dev".
+  // Staging remains a distinct, explicitly opted-in demo environment.
+  if (raw === "dev" || raw === "development") {
+    return process.env.NODE_ENV === "production" ? "production" : "dev";
+  }
   return process.env.NODE_ENV === "production" ? "production" : "dev";
 }
 
