@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { tbCreate, tbGet, tbList, tbPatch, nowIso } from "./trailbase-admin";
 import { isMockMode } from "./paynow";
+import { computeOrderMoney, resolveChargeMode } from "../../../mini-services/trade-engine/order-money";
 
 const TRAILBASE = process.env.TRAILBASE_URL ?? "http://localhost:3001";
 const FINANCE_URL = process.env.FINANCE_URL ?? "http://localhost:3006";
@@ -540,6 +541,20 @@ async function recordDuplicatePayment(
  *     idempotent besides);
  *   · every repeat webhook / poll / sweep converges on the same state.
  */
+/**
+ * Canonical money for an order: the same function the BFF used to open the
+ * session and the engine uses to settle. `session.amount` must match
+ * `chargeCents`, otherwise a legitimate session would be rejected as tampered.
+ */
+async function orderMoneyFor(order: OrderRow) {
+  const auction = await tbGet("auctions", order.auction_id).catch(() => null);
+  return computeOrderMoney({
+    finalPrice: order.final_price,
+    shippingFee: (auction as { shipping_fee?: number } | null)?.shipping_fee,
+    mode: resolveChargeMode(),
+  });
+}
+
 export async function settlePaidOrder(
   session: PaynowSessionRow,
 ): Promise<OrderRow | null> {
@@ -549,13 +564,14 @@ export async function settlePaidOrder(
   // Authoritative-amount invariant: the session must match the order it
   // pays. A mismatch means the row was tampered with or written by a bug —
   // never settle it (fail closed, disputed for the support path).
-  if (Math.round(session.amount * 100) !== Math.round(order.final_price * 100)) {
+  const money = await orderMoneyFor(order);
+  if (Math.round(session.amount * 100) !== money.chargeCents) {
     const already = session.status === "disputed" &&
       String(session.error ?? "").includes("order-amount-mismatch");
     if (!already) {
       await patchSession(session, {
         status: "disputed",
-        error: `order-amount-mismatch: session ${session.amount} vs order ${order.final_price}`,
+        error: `order-amount-mismatch: session ${session.amount} vs charge ${money.chargeCents / 100}`,
       });
       await tbCreate("audit_events", {
         user: null,
@@ -567,7 +583,8 @@ export async function settlePaidOrder(
           reference: session.reference,
           reason: "order-amount-mismatch",
           sessionAmount: session.amount,
-          orderAmount: order.final_price,
+          chargeCents: money.chargeCents,
+          chargeMode: money.mode,
         }),
         created_at: nowIso(),
       });
@@ -674,7 +691,20 @@ async function settlePaidOrderInner(
   order: OrderRow,
 ): Promise<OrderRow | null> {
   const now = nowIso();
-  if (order.status === "pending_payment") {
+  const money = await orderMoneyFor(order);
+
+  // Write sequence, chosen so that no failure leaves a paid order without a
+  // payment record:
+  //   1. patch the order to paid
+  //   2. create the payment row
+  //   3. on failure, REVERT the order to pending_payment and let the journal
+  //      carry the error to the recovery sweep
+  // A crash between 1 and 2 is covered by the durable-settlement journal: the
+  // sweep converges the order exactly once. Idempotency still comes from the
+  // partial UNIQUE index on non-empty reference (R2 §3) — the list-check is
+  // the fast path, the index is the cross-process guarantee.
+  const wasPending = order.status === "pending_payment";
+  if (wasPending) {
     const patched = await tbPatch("orders", order.id, {
       status: "paid",
       paid_at: now,
@@ -683,34 +713,43 @@ async function settlePaidOrderInner(
     if (!patched) throw new Error("orders patch failed");
   }
 
-  // payments row — idempotent at the DB level (partial UNIQUE index on
-  // non-empty reference, R2 §3): the list-check is the fast path, the
-  // index is the cross-process guarantee. A failed insert that turns out
-  // to be an already-recorded reference converges; anything else is a
-  // genuine failure the recovery lane will retry.
   const existing = await tbList("payments", {
     [`filter[order_id][$eq]`]: order.id,
     limit: 50,
   });
   const duplicate = existing.some((p) => String(p.reference) === session.reference);
   if (!duplicate) {
-    const payId = await tbCreate("payments", {
-      order_id: order.id,
-      user: order.buyer_user,
-      method: `paynow-${session.method}`,
-      amount: order.final_price,
-      status: "settled",
-      reference: session.reference,
-      created_at: now,
-    });
+    let payId: number | null = null;
+    try {
+      payId = await tbCreate("payments", {
+        order_id: order.id,
+        user: order.buyer_user,
+        method: `paynow-${session.method}`,
+        amount: money.chargeCents / 100,
+        status: "settled",
+        reference: session.reference,
+        created_at: now,
+      });
+    } catch {
+      payId = null;
+    }
     if (payId == null) {
-      // unique-constraint convergence (another process recorded this
-      // reference) is success; a real store failure is an error.
       const recheck = await tbList("payments", {
         [`filter[reference][$eq]`]: session.reference,
         limit: 1,
       });
-      if (recheck.length === 0) throw new Error("payments insert failed");
+      if (recheck.length === 0) {
+        // Undo the order transition: a paid order must never exist without a
+        // payment row. The journal keeps the error and the sweep retries.
+        if (wasPending) {
+          await tbPatch("orders", order.id, {
+            status: "pending_payment",
+            paid_at: null,
+            updated_at: nowIso(),
+          }).catch(() => false);
+        }
+        throw new Error("payments insert failed");
+      }
     }
   }
 
@@ -725,13 +764,14 @@ async function settlePaidOrderInner(
  *  idempotently (repeated deliveries converge — R2 §2), and its 60s sweep
  *  backfills any delivery lost to a crash. */
 async function fireOrderPaid(order: OrderRow, session: PaynowSessionRow): Promise<void> {
-  const auction = await tbGet("auctions", order.auction_id).catch(() => null);
+  const money = await orderMoneyFor(order);
   financeEvent("order.paid", {
     orderId: order.id,
     buyer: order.buyer_username,
     seller: order.seller_username,
-    itemPrice: Number(order.final_price ?? 0),
-    shipping: Number((auction as { shipping_fee?: number } | null)?.shipping_fee ?? 0),
+    itemPrice: money.itemCents / 100,
+    shipping: money.appliedShippingCents / 100,
+    collectedCents: money.chargeCents,
     method: `paynow-${session.method}`,
     reference: session.reference,
   });

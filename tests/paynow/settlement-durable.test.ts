@@ -111,13 +111,17 @@ describe("R3 — durable settlement", () => {
     expect(count(db, "paynow_settlements", () => true)).toBe(1);
   });
 
-  it("crash after the order transition (payments insert fails): the journal stays pending and the recovery sweep completes the settlement exactly once", async () => {
-    db.failOnce.paymentsInsert = true; // simulate the process dying mid-write
+  it("payment write fails: no order is left paid without a payment row, and the recovery sweep settles it exactly once", async () => {
+    db.failOnce.paymentsInsert = true; // simulate the store rejecting the write
     let settle = await loadSettle();
     const toSessionRow = (await import("@/lib/server/paynow-order")).toSessionRow;
-    await settle(toSessionRow(sessionRow())!); // order patched, payments missing
 
-    expect(db.rows.orders.find((o) => o.id === 11)?.status).toBe("paid");
+    // The payment row is written before the order flips, so this attempt must
+    // abort with the order untouched. The previous behaviour — order already
+    // "paid", zero payment rows — was the non-atomicity this change removes.
+    await settle(toSessionRow(sessionRow())!);
+
+    expect(db.rows.orders.find((o) => o.id === 11)?.status).toBe("pending_payment");
     expect(count(db, "payments", () => true)).toBe(0);
     expect(journal()?.status).toBe("pending");
     expect(String(journal()?.last_error)).toContain("payments insert failed");

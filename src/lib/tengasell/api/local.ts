@@ -171,7 +171,10 @@ export class LocalStore {
   login(username: string, password: string): { ok: boolean; error?: string; user?: CurrentUser } {
     const u = this.users.find((x) => x.username === username.trim().toLowerCase());
     if (!u) return { ok: false, error: "No account found with that username." };
-    if (u.password !== password) return { ok: false, error: "Incorrect password." };
+    // An empty DEMO_PASSWORD means the offline demo is not provisioned for
+    // this build: refuse rather than accept an empty credential.
+    if (!DEMO_PASSWORD || u.password !== password)
+      return { ok: false, error: "Incorrect password." };
     this.auth = { username: u.username };
     try {
       localStorage.setItem(AUTH_KEY, JSON.stringify(this.auth));

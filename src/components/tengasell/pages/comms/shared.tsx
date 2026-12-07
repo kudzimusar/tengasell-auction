@@ -11,8 +11,10 @@ export function FeedbackToaster() {
   return <Toaster position="top-center" closeButton />
 }
 
-// Demo accounts for the sandbox (all passwords: Tengasell#2025)
-export const DEMO_PASSWORD = "Tengasell#2025"
+// Demo accounts for the communications sandbox. The password is opt-in
+// only: seeded credentials are rotated per deployment, so a published
+// default would be both stale and unsafe.
+export const DEMO_PASSWORD = process.env.NEXT_PUBLIC_DEMO_PASSWORD ?? "";
 export const DEMO_ACCOUNTS: { email: string; label: string; kind: "staff" | "seller" | "buyer" }[] = [
   { email: "admin@tengasell.co.zw", label: "Admin", kind: "staff" },
   { email: "compliance@tengasell.co.zw", label: "Compliance", kind: "staff" },

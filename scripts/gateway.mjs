@@ -18,6 +18,7 @@
 
 import http from "node:http";
 import net from "node:net";
+import { createRules } from "./gateway-rules.mjs";
 
 const args = process.argv.slice(2);
 const argOf = (name, fallback) => {
@@ -31,48 +32,21 @@ const APP_PORT = Number(argOf("--app", process.env.APP_PORT || 3000));
 // bind 127.0.0.1 so only the access gate in front of it is reachable.
 const HOST = argOf("--host", process.env.GATEWAY_HOST || "0.0.0.0");
 
-// Optional integration controls — both unset in production, where the gateway
-// behaves exactly as before.
+// Integration controls live in gateway-rules.mjs, where they are unit tested.
+// The defaults are fail-closed: finance / trust / govern are refused even when
+// no allowlist is configured, because those services trust internal headers.
 //   GATEWAY_PORT_MAP="3001=4310,3002=3002"  back services on different ports
 //   GATEWAY_ALLOW_PORTS="3001,3002"         refuse every other XTransformPort
-// The allowlist matters whenever the gateway is the only public surface: without
-// it, any caller could reach an arbitrary local port (TrailBase admin, /_/data).
-const PORT_MAP = new Map(
-  (process.env.GATEWAY_PORT_MAP ?? "")
-    .split(",")
-    .map((pair) => pair.trim())
-    .filter(Boolean)
-    .map((pair) => pair.split("=").map((n) => Number(n)))
-    .filter(([from, to]) => Number.isFinite(from) && Number.isFinite(to)),
-);
-const ALLOW_PORTS = process.env.GATEWAY_ALLOW_PORTS
-  ? new Set(
-      process.env.GATEWAY_ALLOW_PORTS.split(",")
-        .map((n) => Number(n))
-        .filter((n) => Number.isFinite(n)),
-    )
-  : null;
-
-function resolveTarget(rawUrl) {
-  const url = new URL(rawUrl, "http://placeholder");
-  const transform = url.searchParams.get("XTransformPort");
-  if (transform) {
-    url.searchParams.delete("XTransformPort");
-    const qs = url.searchParams.toString();
-    const requested = Number(transform);
-    if (!Number.isFinite(requested)) {
-      return { blocked: true, reason: "invalid XTransformPort" };
-    }
-    if (ALLOW_PORTS && !ALLOW_PORTS.has(requested)) {
-      return { blocked: true, reason: `port ${requested} is not exposed` };
-    }
-    return {
-      port: PORT_MAP.get(requested) ?? requested,
-      path: url.pathname + (qs ? `?${qs}` : ""),
-    };
-  }
-  return { port: APP_PORT, path: rawUrl };
-}
+//   GATEWAY_ALLOW_INTERNAL=1                opt in to privileged ports (two keys)
+//   GATEWAY_TRUST_CLIENT_HEADERS=1          never for a browser-facing gateway
+const rules = createRules({
+  GATEWAY_ALLOW_PORTS: process.env.GATEWAY_ALLOW_PORTS,
+  GATEWAY_ALLOW_INTERNAL: process.env.GATEWAY_ALLOW_INTERNAL,
+  GATEWAY_TRUST_CLIENT_HEADERS: process.env.GATEWAY_TRUST_CLIENT_HEADERS,
+  GATEWAY_PORT_MAP: process.env.GATEWAY_PORT_MAP,
+  GATEWAY_APP_PORT: String(APP_PORT),
+});
+const { resolveTarget, sanitizeHeaders } = rules;
 
 const server = http.createServer((req, res) => {
   const { port, path, blocked, reason } = resolveTarget(req.url || "/");
@@ -91,7 +65,7 @@ const server = http.createServer((req, res) => {
       port,
       method: req.method,
       path,
-      headers: { ...req.headers, host: `127.0.0.1:${port}` },
+      headers: { ...sanitizeHeaders(req.headers), host: `127.0.0.1:${port}` },
     },
     (upstream) => {
       if (process.env.GATEWAY_LOG === "1") {
@@ -124,7 +98,7 @@ server.on("upgrade", (req, socket, head) => {
     return;
   }
   const upstream = net.connect(port, "127.0.0.1", () => {
-    const headers = Object.entries(req.headers)
+    const headers = Object.entries(sanitizeHeaders(req.headers))
       .filter(([k]) => k.toLowerCase() !== "host")
       .map(([k, v]) => `${k}: ${v}`)
       .join("\r\n");
@@ -141,4 +115,8 @@ server.on("upgrade", (req, socket, head) => {
 server.listen(LISTEN, HOST, () => {
   console.log(`tengasell gateway on http://${HOST}:${LISTEN} → app :${APP_PORT}`);
   console.log(`  ?XTransformPort=3001 → Trailbase · 3002 trade engine · 3004 GIS …`);
+  console.log(
+    `  allowlist: ${rules.allow ? [...rules.allow].join(",") : "(unset — internal ports refused)"}` +
+      ` · internal: ${rules.allowInternal ? "OPTED IN" : "refused"}`
+  );
 });

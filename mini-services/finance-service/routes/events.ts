@@ -24,6 +24,7 @@ import {
   chargeFeaturedFee,
 } from "../money";
 import { tbGetOrder, tbGetAuction } from "../trailbase";
+import { computeOrderMoney, resolveChargeMode } from "../../trade-engine/order-money";
 
 function logEvent(type: string, payload: Record<string, unknown>): void {
   insert(`INSERT INTO events_log(type, payload) VALUES(?, ?)`, [type, JSON.stringify(payload)]);
@@ -37,12 +38,18 @@ async function ensureFundedFromTrailbase(orderId: number): Promise<void> {
   const paymentAmounts = await tbGetAuction(order.auction_id)
     .then((a) => ({ shipping: Number(a?.shipping_fee ?? 0) }))
     .catch(() => ({ shipping: 0 }));
+  const money = computeOrderMoney({
+    finalPrice: order.final_price,
+    shippingFee: paymentAmounts.shipping,
+    mode: resolveChargeMode(),
+  });
   fundEscrow({
     orderId,
     buyer: String(order.buyer_username ?? ""),
     seller: String(order.seller_username ?? ""),
-    itemPriceCents: toCents(Number(order.final_price ?? 0)),
-    shippingCents: toCents(paymentAmounts.shipping),
+    itemPriceCents: money.itemCents,
+    shippingCents: money.appliedShippingCents,
+    collectedCents: money.chargeCents,
     method: "backfill",
     reference: null,
     paidAt: order.paid_at,
@@ -59,12 +66,17 @@ export function registerEventRoutes(on: AddRoute): void {
     if (type === "order.paid") {
       const orderId = Number(payload.orderId);
       if (!Number.isInteger(orderId) || orderId <= 0) throw new HttpError(400, "orderId required", "bad_field");
+      // The engine sends itemPrice/shipping already reconciled to the
+      // collection, plus collectedCents as the assertion. A caller that only
+      // sends an inflated pair is refused by fundEscrow.
       const created = fundEscrow({
         orderId,
         buyer: String(payload.buyer ?? ""),
         seller: String(payload.seller ?? ""),
         itemPriceCents: toCents(Number(payload.itemPrice ?? 0)),
         shippingCents: toCents(Number(payload.shipping ?? 0)),
+        collectedCents:
+          payload.collectedCents == null ? undefined : Number(payload.collectedCents),
         method: typeof payload.method === "string" ? payload.method : undefined,
         reference: typeof payload.reference === "string" ? payload.reference : null,
         actor: "system:engine",

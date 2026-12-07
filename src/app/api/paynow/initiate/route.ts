@@ -27,7 +27,8 @@ import {
   resolveUserFromToken,
   sandboxRedirectUrl,
 } from "@/lib/server/paynow-order";
-import { nowIso, tbCreate } from "@/lib/server/trailbase-admin";
+import { nowIso, tbCreate, tbGet } from "@/lib/server/trailbase-admin";
+import { computeOrderMoney, resolveChargeMode } from "../../../../../mini-services/trade-engine/order-money";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -90,7 +91,17 @@ export async function POST(req: NextRequest) {
     if (order.status !== "pending_payment") {
       return json({ ok: false, error: "This order is not awaiting payment." }, 409);
     }
-    if (!(order.final_price > 0)) {
+    // Canonical money model — the same function the engine and the finance
+    // service use, so the amount charged, the payment record and the escrow
+    // hold cannot diverge. PAYMENT_CHARGE_MODE selects the authority; the
+    // default keeps the long-standing "win price" charge.
+    const auction = await tbGet("auctions", order.auction_id).catch(() => null);
+    const money = computeOrderMoney({
+      finalPrice: order.final_price,
+      shippingFee: (auction as { shipping_fee?: number } | null)?.shipping_fee,
+      mode: resolveChargeMode(),
+    });
+    if (!(money.chargeCents > 0)) {
       return json({ ok: false, error: "Invalid order amount." }, 400);
     }
 
@@ -116,7 +127,7 @@ export async function POST(req: NextRequest) {
 
     const result = await initiateTransaction({
       reference,
-      amount: order.final_price,
+      amount: money.chargeCents / 100,
       additionalInfo: `Tengasell order #${orderId} — ${order.auction_title}`.slice(0, 120),
       returnUrl,
       resultUrl,
@@ -140,7 +151,7 @@ export async function POST(req: NextRequest) {
     const redirectUrl = mock
       ? sandboxRedirectUrl({
           reference,
-          amount: order.final_price,
+          amount: money.chargeCents / 100,
           method,
           title: order.auction_title,
           orderId,
@@ -152,7 +163,7 @@ export async function POST(req: NextRequest) {
     const sessionId = await tbCreate("paynow_sessions", {
       order_id: orderId,
       reference,
-      amount: order.final_price,
+      amount: money.chargeCents / 100,
       method,
       phone: phone ?? null,
       status: "pending",
