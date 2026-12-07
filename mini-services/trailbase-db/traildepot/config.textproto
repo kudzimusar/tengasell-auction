@@ -123,6 +123,42 @@ record_apis: [
     update_access_rule: "EXISTS(SELECT 1 FROM _user WHERE id = _USER_.id AND admin = TRUE)"
   },
   {
+    # Paynow settlement journal — durable idempotency for order settlement
+    # (unique reference = atomic claim). Internal bookkeeping for the
+    # /api/paynow/* routes and the reconcile sweep: admin token only.
+    name: "paynow_settlements"
+    table_name: "paynow_settlements"
+    acl_authenticated: [CREATE, READ, UPDATE]
+    read_access_rule: "EXISTS(SELECT 1 FROM _user WHERE id = _USER_.id AND admin = TRUE)"
+    create_access_rule: "EXISTS(SELECT 1 FROM _user WHERE id = _USER_.id AND admin = TRUE)"
+    update_access_rule: "EXISTS(SELECT 1 FROM _user WHERE id = _USER_.id AND admin = TRUE)"
+  },
+  {
+    # Paynow order-settlement marker — the order-level invariant
+    # (TENGASELL-PAY-R1-SECURITY-01-R2 §2/§3): order_id PRIMARY KEY means
+    # exactly one authoritative settlement per order, ever. Admin token
+    # only (written once by the settlement winner, read by the sweep).
+    name: "paynow_order_settled"
+    table_name: "paynow_order_settled"
+    acl_authenticated: [CREATE, READ]
+    read_access_rule: "EXISTS(SELECT 1 FROM _user WHERE id = _USER_.id AND admin = TRUE)"
+    create_access_rule: "EXISTS(SELECT 1 FROM _user WHERE id = _USER_.id AND admin = TRUE)"
+  },
+  {
+    # Paynow settlement claim ledger — append-only claim epochs (R3 §3):
+    # the database-atomic claim/lease arbiters for paynow settlement
+    # workers. UNIQUE(reference, epoch) makes exactly one claimant win
+    # per epoch; rows are never deleted (payment evidence is preserved),
+    # and the only UPDATE is a failing claimant expiring its own lease.
+    # Admin token only (written by /api/paynow/* routes and the sweep).
+    name: "paynow_settlement_claims"
+    table_name: "paynow_settlement_claims"
+    acl_authenticated: [CREATE, READ, UPDATE]
+    read_access_rule: "EXISTS(SELECT 1 FROM _user WHERE id = _USER_.id AND admin = TRUE)"
+    create_access_rule: "EXISTS(SELECT 1 FROM _user WHERE id = _USER_.id AND admin = TRUE)"
+    update_access_rule: "EXISTS(SELECT 1 FROM _user WHERE id = _USER_.id AND admin = TRUE)"
+  },
+  {
     # Public feedback (Yahoo Auctions-style ratings)
     name: "ratings"
     table_name: "ratings"

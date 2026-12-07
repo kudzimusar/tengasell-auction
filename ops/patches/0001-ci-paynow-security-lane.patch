@@ -1,0 +1,84 @@
+From df1c26cc331c75a184c6bc62bfef431ec1f82243 Mon Sep 17 00:00:00 2001
+From: Z User <z@container>
+Date: Mon, 7 Dec 2026 04:10:26 +0000
+Subject: [PATCH] =?UTF-8?q?ci(paynow):=20add=20the=20blocking=20paynow-sec?=
+ =?UTF-8?q?urity=20lane=20(R3=20=C2=A76)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Runs the full adversarial negative-test suite at every head: 91 cases
+in 11 files (tests/paynow/), pinned runner vitest@3.2.7 installed
+--no-save exactly per the documented local CI-mirror recipe
+(docs/PAYNOW.md §8). No continue-on-error — the lane blocks merges.
+
+All three lane steps verified on this tree exactly as written:
+npm ci (valid package-lock.json) → npm install --no-save vitest@3.2.7
+→ npx vitest run = 91/91 green.
+
+Publication note: the transport App currently lacks repository write
+access (403 on tree creation) — this commit ships in the local
+custody chain with a reusable patch + Owner handoff under
+ops/patches/ (no permission bypass attempted).
+
+Recommended branch protection (Owner action): mark 'Paynow security
+suite (blocking)' as a required status check before merging to main.
+---
+ .github/workflows/ci.yml | 34 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 4a7d409..1602257 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -4,6 +4,8 @@ name: CI
+ #   npm ci → prisma generate → prisma db push → next build → boot standalone → probe.
+ # Probes assert real behaviour: / = 200, /api/public/status = 200 {"ok":true},
+ # /api/v1/listings = 401 (auth guard is expected to reject anonymous callers).
++# The paynow-security lane mirrors docs/PAYNOW.md §8 exactly (the CI mirror
++# recipe — same pinned runner, same --no-save install, same `npx vitest run`).
+ 
+ on:
+   push:
+@@ -99,6 +101,38 @@ jobs:
+           if-no-files-found: ignore
+           retention-days: 7
+ 
++  paynow-security:
++    name: Paynow security suite (blocking)
++    runs-on: ubuntu-latest
++    timeout-minutes: 10
++    # TENGASELL-PAY-R1-SECURITY-01 — the negative-test suite for the Paynow
++    # payment plane: 91 adversarial cases in 11 files (tests/paynow/). The
++    # suite ships its own in-memory TrailBase records-API emulator and Paynow
++    # gateway emulator on global.fetch — no database, no network, no DOM.
++    # The runner is installed --no-save at the pinned version so the shared
++    # package-lock.json does not move for a dev-only tool (bun-based local
++    # dev installs it the same way — see docs/PAYNOW.md §8).
++    env:
++      CI: "true"
++    steps:
++      - name: Checkout
++        uses: actions/checkout@v4
++
++      - name: Setup Node.js
++        uses: actions/setup-node@v4
++        with:
++          node-version: "22"
++          cache: npm
++
++      - name: Install dependencies
++        run: npm ci --no-audit --no-fund
++
++      - name: Install the pinned test runner
++        run: npm install --no-save --no-audit --no-fund vitest@3.2.7
++
++      - name: Run the Paynow negative-test suite
++        run: npx vitest run
++
+   quality:
+     name: Lint and typecheck (baseline debt — non-blocking)
+     runs-on: ubuntu-latest
+-- 
+2.47.3
+
