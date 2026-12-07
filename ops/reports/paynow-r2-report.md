@@ -1,5 +1,20 @@
 # TENGASELL-PAY-R1-SECURITY-01-R2 — Evidence Record
 
+> **Addendum (2026-12-07, TENGASELL-PAY-R1-SECURITY-01-R3):** two claims in
+> this record are corrected by the independent review and superseded by R3.
+> (1) §B §3's takeover design ("DELETE + re-INSERT arbitrated by the
+> `UNIQUE(reference)` index — DB-enforced CAS") was **not provable against
+> the real TrailBase runtime**: the committed ACL grants only
+> CREATE/READ/UPDATE on `paynow_settlements`, no DELETE. R2's 87/87 suite
+> result was **emulator-grade** for that mechanism (the emulator did not
+> enforce authorization). R3 replaces it with the append-only epoch-CAS
+> claim ledger (`paynow_settlement_claims`, migration `U1000000009`) —
+> INSERT-only, UNIQUE(reference, epoch), never DELETE — proven on a real
+> TrailBase v0.35.1 instance by the R3 drill (8/8). (2) §D's environment
+> limitation note stands and is now stronger: the settlement plane's
+> real-runtime proof is the R3 drill, not this report's suite. See
+> `ops/reports/paynow-r3-report.md` and `docs/PAYNOW.md` §10.
+
 **Programme:** TENGASELL-PAY-R1-SECURITY-01-R2 (payment settlement hardening, CI enforcement, certification readiness)
 **Branch:** `feat/tengasell-paynow-completion` (PR #24)
 **Base SHA:** `bcb95ccfdd863ccd7ad543d4edd93f11b58afd56` (the previously verified candidate)

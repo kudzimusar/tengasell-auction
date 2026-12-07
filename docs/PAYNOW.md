@@ -337,3 +337,86 @@ npx vitest run
 # Test Files  10 passed (10)
 #      Tests   87 passed (87)
 ```
+
+## §10 — Real-runtime proof & the blocking CI lane (TENGASELL-PAY-R1-SECURITY-01-R3)
+
+### 10.1 — What R3 corrected (the review's two P0 findings)
+
+1. **The claim protocol was ACL-impossible.** R2's stale-claim takeover
+   used a records-API **DELETE + re-INSERT** arbitrated by
+   `UNIQUE(reference)` — but the committed ACL for
+   `paynow_settlements` grants only CREATE/READ/UPDATE. The emulator
+   suite could not prove real TrailBase behaviour, and in production the
+   takeover would have failed on every real call.
+2. **The payments row preceded the marker.** `settlePaidOrderInner()`
+   wrote the payments row before the `paynow_order_settled` insert, so
+   two distinct paid references could each write a payments row before
+   either lost the marker race.
+
+### 10.2 — The corrected protocol (shipped in commits `51a2908`…`c63ee38`)
+
+- **`paynow_settlement_claims`** — an **append-only claim ledger**
+  (migration `U1000000009`): every claim is one INSERT with
+  `UNIQUE(reference, epoch)`. Racing workers — fresh acquisition or
+  expired-lease takeover — insert the same next epoch and **exactly one
+  wins**; the loser fails closed. The current claimant is the
+  highest-epoch row; a claim is fresh while its `lease_expires` is in
+  the future. Nothing is ever deleted (payment evidence is preserved
+  and the protocol needs only CREATE/READ/UPDATE — exactly the
+  committed ACL).
+- **Marker-first arbitration** — `settlePaidOrder` inserts the
+  `paynow_order_settled` marker **before any financially significant
+  write** (order transition, payments row, notification, audit,
+  finance). The losing *distinct* reference routes straight to the
+  durable duplicate-payment exception path; the losing *same* reference
+  converges (step 4a heal). A failing claimant expires its own lease so
+  takeover is immediate.
+
+### 10.3 — The real-service drill (the emulator-grade gap, closed)
+
+`ops/paynow-real-service-drill.ts` proves the protocol on a **real
+TrailBase v0.35.1** instance with the **real production module**
+(imported as-is — no emulation, no stubbed network): 8 checks — real
+ACL refusals (anonymous + non-admin), append-only enforcement (DELETE
+refused even for the admin token), a genuine two-process
+same-reference race, a two-process **distinct-reference race** with the
+duplicate-payment exception path, expired-lease takeover, crash-after-
+marker recovery, late-repeat no-op, and ledger integrity. Result:
+**8/8 PASS**.
+
+```bash
+# against a disposable depot copy (refuses non-localhost targets):
+TRAILBASE_URL=http://127.0.0.1:3201 FINANCE_URL=http://127.0.0.1:3299 \
+  bun ops/paynow-real-service-drill.ts
+```
+
+### 10.4 — Current verification numbers
+
+- negative-test suite: **91 cases / 11 files** (`order-arbitration.test.ts`
+  added — deterministic interleave barrier; the emulator mirrors the
+  DB-enforced guards);
+- migration certification: `node ops/paynow-migration-cert.ts` —
+  **19/19** (incl. U9 clean install, live-state upgrade U7→U8→U9, claim
+  ledger CAS constraint proofs, rollback drill);
+- real-service drill: **8/8** on TrailBase v0.35.1 (§10.3);
+- CI at the R3 head: build-and-smoke **success** (lint/typecheck lane
+  reports the known pre-existing baseline debt, non-blocking).
+
+### 10.5 — The blocking CI lane & the owner handoff
+
+The `paynow-security` lane (the §8 recipe executed by CI: checkout →
+Node 22 → `npm ci` → `npm install --no-save vitest@3.2.7` →
+`npx vitest run`, no `continue-on-error`) is committed in the custody
+chain between `build-and-smoke` and `quality`. The writing transport
+lost repository write access during R3 (403 on tree creation), so the
+lane ships as a **reusable Owner artifact** under `ops/patches/`:
+
+- `ops/patches/0001-ci-paynow-security-lane.patch` — the exact
+  `git am`-able lane commit;
+- `ops/patches/README.md` — three one-shot apply options (GitHub web
+  editor / authenticated local git push / re-authorizing the transport
+  App) plus the branch-protection owner action (mark *"Paynow security
+  suite (blocking)"* a required status check before merging to main).
+
+Until it lands, the suite runs locally exactly as the lane would (§8
+recipe) and the 91/91 result is that run. No permission was bypassed.
