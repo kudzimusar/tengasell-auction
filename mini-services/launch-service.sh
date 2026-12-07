@@ -15,7 +15,9 @@ export ALLOW_SIMULATED_PAYMENTS
 FOLDER_NAME="${1:?usage: launch-service.sh <folder> <port> [entry]}"
 PORT="${2:?port required}"
 ENTRY="${3:-index.ts}"
-BASE="/home/z/my-project/mini-services/${FOLDER_NAME}"
+# Anchor service paths to this script, not a recycled agent's home path.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BASE="${SCRIPT_DIR}/${FOLDER_NAME}"
 
 # Already listening? Nothing to do.
 if ss -tln "sport = :${PORT}" 2>/dev/null | grep -q "LISTEN"; then
