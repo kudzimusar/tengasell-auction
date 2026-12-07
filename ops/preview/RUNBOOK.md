@@ -5,6 +5,9 @@ Every service binds **loopback only**; the single public entry point is an
 access-gated tunnel. Nothing here touches the production Fly app, live money,
 or the published seed credentials.
 
+- Public URL (this round): `https://fundamentals-reservation-dam-darwin.trycloudflare.com`
+  — quick tunnels are ephemeral; a new hostname is minted per tunnel and the old
+  one stops resolving. Revoking the tunnel is the revocation step.
 - Stack root: `/tmp/paynow-r4-integ`
 - Integrated worktree: `/tmp/paynow-r4-integ/wt` (branch `feat/tengasell-paynow-r4-integration`)
 - Evidence: `/tmp/paynow-r4-integ/evidence`
@@ -15,6 +18,7 @@ or the published seed credentials.
 | ---- | ------- | -------- |
 | 4310 | TrailBase 0.35.1 (staging depot) | loopback only — `/_/` admin refused by the gate |
 | 3002 | trade engine (+ WebSocket) | loopback only, allowlisted through the gateway |
+| — | service ports | `TRADE_ENGINE_PORT` / `FINANCE_PORT`; the container's public `PORT` is deliberately ignored |
 | 3006 | finance service | loopback only — **never** allowlisted (trusts `x-tgs-admin`) |
 | 4330 | Next.js standalone (BFF) | loopback only |
 | 4340 | gateway (`scripts/gateway.mjs`) | loopback only |
@@ -48,6 +52,7 @@ The gate is a separate application-layer check in front of the tunnel:
 - HMAC-signed, `HttpOnly` + `SameSite=Lax` cookie `tgs_uat`, 8 h TTL.
 - Constant-time credential comparison; per-IP login throttle (5 attempts / 5 min).
 - Refuses `/_/`, `/_admin`, `/api/_admin`, `/.git`, `/_data` and path traversal.
+- Malformed cookies are parsed by `gate-cookies.mjs` and fail closed (6 tests).
 - WebSocket upgrades require a valid session.
 - Sets `X-Forwarded-*` so the BFF sees the real client.
 
@@ -63,6 +68,8 @@ Verified refusals over the public HTTPS host:
 | `XTransformPort=9999` | `403` |
 | `XTransformPort=3006` (finance) | `403` |
 | `XTransformPort=3001` (record API) | `200` |
+| `XTransformPort=3006` with no allowlist | `403` — privileged ports are denied by default |
+| caller-supplied `x-tgs-admin` | stripped at the edge |
 | Records API unauthenticated | `401` |
 
 ## 4. Credentials

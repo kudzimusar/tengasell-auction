@@ -36,11 +36,15 @@
 import { createServer } from "node:http";
 import { Server, type Socket } from "socket.io";
 import { simulatedPaymentsAllowed } from "./pay-gate";
+import { resolveServicePort } from "../service-port";
 import { computeOrderMoney, resolveChargeMode, settlementReference } from "./order-money";
 
 // Portable: port and TrailBase origin are configuration, not constants. A
 // non-default TrailBase port previously sent every record call to :3001.
-const PORT = Number(process.env.PORT ?? 3002);
+// Service-scoped port. PORT is the container's PUBLIC port (the gateway binds
+// it), so inheriting it here would make the engine fight the gateway and the
+// finance service for 8080. TRADE_ENGINE_PORT is the only override.
+const PORT = resolveServicePort(process.env, "TRADE_ENGINE_PORT", 3002);
 // Internal service — loopback only. The gateway is the single public port.
 const HOST = process.env.TRADE_ENGINE_HOST ?? "127.0.0.1";
 const TRAILBASE = process.env.TRAILBASE_URL ?? "http://localhost:3001";
