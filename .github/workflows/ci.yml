@@ -4,6 +4,8 @@ name: CI
 #   npm ci → prisma generate → prisma db push → next build → boot standalone → probe.
 # Probes assert real behaviour: / = 200, /api/public/status = 200 {"ok":true},
 # /api/v1/listings = 401 (auth guard is expected to reject anonymous callers).
+# The paynow-security lane mirrors docs/PAYNOW.md §8 exactly (the CI mirror
+# recipe — same pinned runner, same --no-save install, same `npx vitest run`).
 
 on:
   push:
@@ -98,6 +100,38 @@ jobs:
             npm-install.log
           if-no-files-found: ignore
           retention-days: 7
+
+  paynow-security:
+    name: Paynow security suite (blocking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # TENGASELL-PAY-R1-SECURITY-01 — the negative-test suite for the Paynow
+    # payment plane: 91 adversarial cases in 11 files (tests/paynow/). The
+    # suite ships its own in-memory TrailBase records-API emulator and Paynow
+    # gateway emulator on global.fetch — no database, no network, no DOM.
+    # The runner is installed --no-save at the pinned version so the shared
+    # package-lock.json does not move for a dev-only tool (bun-based local
+    # dev installs it the same way — see docs/PAYNOW.md §8).
+    env:
+      CI: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Install the pinned test runner
+        run: npm install --no-save --no-audit --no-fund vitest@3.2.7
+
+      - name: Run the Paynow negative-test suite
+        run: npx vitest run
 
   quality:
     name: Lint and typecheck (baseline debt — non-blocking)
