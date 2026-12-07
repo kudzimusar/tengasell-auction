@@ -1,22 +1,27 @@
-// ops/paynow-migration-cert.ts — R2 §7 migration certification on
+// ops/paynow-migration-cert.ts — R2 §7 / R3 §3 migration certification on
 // DISPOSABLE databases only (never production, never shared staging).
 //
-// Certifies migration U1000000008__paynow_settlement_guards.sql:
-//   1. CLEAN INSTALL — all migrations U…1..U…8 apply in order to a fresh
+// Certifies migrations U1000000008__paynow_settlement_guards.sql and
+// U1000000009__paynow_settlement_claims.sql:
+//   1. CLEAN INSTALL — all migrations U…1..U…9 apply in order to a fresh
 //      SQLite database; every new object exists (columns, marker table,
-//      partial unique index).
+//      partial unique index, claim-ledger table + current-claim index).
 //   2. UPGRADE from the REAL preceding state — a copy of the live recovered
 //      database (deploy/seed/trailbase-main.db, which sits at the U6/U7
 //      state: paynow_sessions exists, paynow_settlements does not) with
-//      U7→U8 applied on top; existing data untouched (backfill check:
+//      U7→U8→U9 applied on top; existing data untouched (backfill check:
 //      none required).
 //   3. CONSTRAINT PROOFS — duplicate non-empty payment reference rejected;
 //      multiple classic '' references allowed; marker order_id PRIMARY KEY
 //      and reference UNIQUE both enforced; claim lease columns accept NULL
-//      (pre-R2 rows = expired lease by construction).
+//      (pre-R2 rows = expired lease by construction); claim ledger
+//      UNIQUE(reference, epoch) enforced (the R3 §3 compare-and-swap),
+//      same reference at distinct epochs allowed (append-only takeovers),
+//      distinct references at the same epoch allowed (independent claims).
 //   4. ROLLBACK / RECOVERY drill — the reversible parts (marker table,
-//      partial index) are dropped and re-created; the ALTERed columns are
-//      documented as SQLite-irreversible with the recovery procedure.
+//      partial index, claim ledger) are dropped and re-created; the ALTERed
+//      columns are documented as SQLite-irreversible with the recovery
+//      procedure.
 //
 // Usage: node ops/paynow-migration-cert.ts   (exit 0 = all certifications pass)
 // (node:sqlite — custom SQL functions are required to stub TrailBase's
@@ -53,7 +58,8 @@ const U5 = "U1000000005__order_address.sql";
 const U6 = "U1000000006__gap8.sql";
 const U7 = "U1000000007__paynow_settlements.sql";
 const U8 = "U1000000008__paynow_settlement_guards.sql";
-const ALL = [U1, U2, U3, U4, U5, U6, U7, U8];
+const U9 = "U1000000009__paynow_settlement_claims.sql";
+const ALL = [U1, U2, U3, U4, U5, U6, U7, U8, U9];
 
 type Db = DatabaseSync;
 
@@ -113,6 +119,21 @@ try {
       indexes.includes("idx_payments_reference"),
       `index list includes ${indexes.filter((i) => i.includes("payments")).join(", ") || "none"}`,
     );
+
+    // R3 §3 — the claim ledger
+    check(
+      "clean install: paynow_settlement_claims ledger table created",
+      tables.includes("paynow_settlement_claims"),
+      tables.filter((t) => t.startsWith("paynow")).join(", "),
+    );
+    const claimCols = db
+      .prepare("PRAGMA table_info(paynow_settlement_claims)")
+      .all() as { name: string }[];
+    check(
+      "clean install: claim ledger current-claim index created",
+      indexes.includes("idx_settlement_claims_current"),
+      `ledger columns: ${claimCols.map((c) => c.name).join(", ")}`,
+    );
     db.close();
   }
 
@@ -125,15 +146,16 @@ try {
     const db = open(file);
     // the live seed already sits at the U6 state (paynow_sessions exists,
     // paynow_settlements does not) — the EXACT preceding state for the
-    // U7→U8 upgrade under certification.
+    // U7→U8→U9 upgrade under certification.
     db.exec("BEGIN");
     db.exec(sql(U7)); // IF NOT EXISTS — no-op safety on any state
-    db.exec(sql(U8)); // the migration under certification
+    db.exec(sql(U8)); // R2 guards under certification
+    db.exec(sql(U9)); // R3 claim ledger under certification
     db.exec("COMMIT");
 
     const payRows = (db.prepare("SELECT COUNT(*) n FROM payments").get() as { n: number }).n;
     check(
-      "upgrade: live data intact after U7→U8 (backfill check — none required)",
+      "upgrade: live data intact after U7→U8→U9 (backfill check — none required)",
       payRows === 4,
       `payments rows before/after: ${payRows} (unchanged); no duplicate non-empty references existed`,
     );
@@ -145,6 +167,15 @@ try {
       "upgrade: journal lease columns present on the upgraded database",
       cols.includes("claim_token") && cols.includes("lease_expires"),
       cols.join(", "),
+    );
+
+    const ledgerTables = (
+      db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]
+    ).map((t) => t.name);
+    check(
+      "upgrade: claim ledger created on top of the live state (no rows — no backfill)",
+      ledgerTables.includes("paynow_settlement_claims"),
+      `ledger exists empty; pre-R3 references have no ledger rows (next attempt inserts epoch 1)`,
     );
     db.close();
   }
@@ -236,21 +267,80 @@ try {
       legacy.claim_token === null && legacy.lease_expires === null,
       `row accepted with NULL token/lease`,
     );
+
+    // 3f. R3 §3 — claim ledger UNIQUE(reference, epoch): the CAS. A
+    // duplicate (reference, epoch) is REJECTED — of two racing claimants
+    // inserting the same epoch, exactly one wins.
+    db.exec(
+      "INSERT INTO paynow_settlement_claims(reference, epoch, claim_token, lease_expires, created_at) VALUES ('TS-CAS-1', 1, 'worker-a', '2026-12-04T00:01:00Z', '2026-12-04T00:00:00Z')",
+    );
+    let casRejected = false;
+    try {
+      db.exec(
+        "INSERT INTO paynow_settlement_claims(reference, epoch, claim_token, lease_expires, created_at) VALUES ('TS-CAS-1', 1, 'worker-b', '2026-12-04T00:01:00Z', '2026-12-04T00:00:30Z')",
+      );
+    } catch (e) {
+      casRejected = String(e).includes("UNIQUE");
+    }
+    check(
+      "constraint: claim ledger UNIQUE(reference, epoch) — duplicate epoch REJECTED (the CAS)",
+      casRejected,
+      casRejected ? "racing second claimant for the same epoch raised UNIQUE" : "insert wrongly succeeded",
+    );
+
+    // 3g. same reference at the NEXT epoch allowed — append-only takeovers
+    db.exec(
+      "INSERT INTO paynow_settlement_claims(reference, epoch, claim_token, lease_expires, created_at) VALUES ('TS-CAS-1', 2, 'worker-b', '2026-12-04T00:03:00Z', '2026-12-04T00:02:00Z')",
+    );
+    const epochs = db
+      .prepare("SELECT epoch FROM paynow_settlement_claims WHERE reference = 'TS-CAS-1' ORDER BY epoch")
+      .all() as { epoch: number }[];
+    check(
+      "constraint: same reference at distinct epochs ALLOWED — append-only takeover history",
+      epochs.length === 2 && epochs[0].epoch === 1 && epochs[1].epoch === 2,
+      `epochs: ${epochs.map((e) => e.epoch).join(", ")}`,
+    );
+
+    // 3h. distinct references at the SAME epoch allowed — independent claims
+    db.exec(
+      "INSERT INTO paynow_settlement_claims(reference, epoch, claim_token, lease_expires, created_at) VALUES ('TS-CAS-2', 1, 'worker-c', '2026-12-04T00:01:00Z', '2026-12-04T00:00:00Z')",
+    );
+    check(
+      "constraint: distinct references at the same epoch ALLOWED — independent claims",
+      true,
+      "two references both hold epoch 1 concurrently",
+    );
+
+    // 3i. current-claim lookup: ORDER BY epoch DESC LIMIT 1 is served by
+    // the composite index (EXPLAIN QUERY PLAN uses idx_settlement_claims_current)
+    const plan = db
+      .prepare("EXPLAIN QUERY PLAN SELECT * FROM paynow_settlement_claims WHERE reference = ? ORDER BY epoch DESC LIMIT 1")
+      .all("TS-CAS-1") as unknown as { detail: string }[];
+    const planText = plan.map((p) => String(p.detail)).join(" | ");
+    check(
+      "constraint: current-claim lookup uses the composite index",
+      planText.includes("idx_settlement_claims_current"),
+      planText,
+    );
     db.close();
   }
 
   // ── 4. ROLLBACK / RECOVERY drill (disposable) ─────────────────────────
   {
     const db = open(`${SCRATCH}/constraints.db`);
-    // reversible parts: drop the partial index and the marker table
+    // reversible parts: drop the partial index, the marker table and the
+    // claim ledger (a production rollback of the ledger would discard
+    // claim HISTORY only — journal/marker/payments evidence is untouched;
+    // every pre-R3 reference simply re-claims at epoch 1 on next attempt)
     db.exec("DROP INDEX IF EXISTS idx_payments_reference");
     db.exec("DROP TABLE IF EXISTS paynow_order_settled");
+    db.exec("DROP TABLE IF EXISTS paynow_settlement_claims");
     const tables = (
       db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]
     ).map((t) => t.name);
     check(
-      "rollback drill: idx_payments_reference + paynow_order_settled dropped cleanly",
-      !tables.includes("paynow_order_settled"),
+      "rollback drill: idx_payments_reference + paynow_order_settled + claim ledger dropped cleanly",
+      !tables.includes("paynow_order_settled") && !tables.includes("paynow_settlement_claims"),
       "ALTER-added columns remain (SQLite cannot DROP COLUMN pre-3.35; recovery = new migration reverting semantics, rows keep NULL leases → pre-R2 takeover-eligible)",
     );
     // re-apply the OBJECT half of the migration (marker table + partial
@@ -264,12 +354,18 @@ try {
       .filter((line) => !/^ALTER TABLE/i.test(line.trim()))
       .join("\n");
     db.exec(objectsOnly);
+    db.exec(sql(U9)); // fully IF NOT EXISTS — no ALTERs, re-runnable whole
     const indexes = (
       db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all() as { name: string }[]
     ).map((t) => t.name);
+    const tablesNow = (
+      db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]
+    ).map((t) => t.name);
     check(
-      "rollback drill: the IF NOT EXISTS objects re-create cleanly after rollback",
-      indexes.includes("idx_payments_reference"),
+      "rollback drill: the IF NOT EXISTS objects re-create cleanly after rollback (ledger is fully re-runnable — no ALTERs)",
+      indexes.includes("idx_payments_reference") &&
+        tablesNow.includes("paynow_settlement_claims") &&
+        indexes.includes("idx_settlement_claims_current"),
       "ALTER-added columns persist harmlessly (NULL lease = pre-R2 takeover-eligible shape)",
     );
     db.close();
