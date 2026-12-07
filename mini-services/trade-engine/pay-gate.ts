@@ -50,8 +50,12 @@ export function paymentEnvironment(env: NodeJS.ProcessEnv = process.env): Paymen
   const raw = String(env.PAYMENT_ENV ?? "").trim().toLowerCase();
   if (raw === "production" || raw === "prod") return "production";
   if (raw === "staging") return "staging";
-  if (raw === "dev" || raw === "development") return "dev";
   const nodeEnv = env.NODE_ENV ?? process.env.NODE_ENV;
+  // A production-mode app must not silently downgrade to permissive "dev"
+  // simulated settlement. Only the explicit staging authority may opt in.
+  if (raw === "dev" || raw === "development") {
+    return nodeEnv === "production" ? "production" : "dev";
+  }
   return nodeEnv === "production" ? "production" : "dev";
 }
 
