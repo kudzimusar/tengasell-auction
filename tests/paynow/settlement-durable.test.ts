@@ -208,7 +208,7 @@ describe("R3 — durable settlement", () => {
 
     expect(count(db, "payments", () => true)).toBe(writesBefore.payments);
     expect(count(db, "notifications", () => true)).toBe(writesBefore.notifications);
-    expect(count(db, "audit_events", () => true).toBe(writesBefore.audits);
+    expect(count(db, "audit_events", () => true)).toBe(writesBefore.audits);
   });
 
   it("session amount contradicting the authoritative order amount is never settled (disputed)", async () => {
