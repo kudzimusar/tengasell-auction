@@ -22,9 +22,8 @@ primary_region = "jnb"          # Johannesburg — closest to Zimbabwe
   APP_URL = "https://tengasell-zw.fly.dev"
   NODE_ENV = "production"
   GATEWAY_LOG = "1"
-  # Seeded staff account (change before sharing the URL)
-  ADMIN_USERNAME = "admin"
-  ADMIN_PASSWORD = "Tengasell#2025"
+  # Staff credentials MUST NOT be committed or set in [env].
+  # Configure private values through Fly secrets before any external UAT.
 
 [[mounts]]
   source = "tengasell_data"
