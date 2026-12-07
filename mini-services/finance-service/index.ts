@@ -17,7 +17,7 @@
 //   · reverses escrow for cancelled orders,
 //   · refreshes the cached seller balances.
 
-import { PORT, DB_PATH, INTERNAL_TOKEN } from "./config";
+import { PORT, HOST, DB_PATH, INTERNAL_TOKEN } from "./config";
 import { all, scalar } from "./db"; // module load runs idempotent migrations
 import { HttpError, type Ctx, type Method, type RouteHandler } from "./http";
 import { toCents } from "./util";
@@ -31,6 +31,7 @@ import {
   verifyLedger,
 } from "./money";
 import { tbListOrders, tbGetAuction } from "./trailbase";
+import { computeOrderMoney, resolveChargeMode } from "../trade-engine/order-money";
 import { registerMeRoutes } from "./routes/me";
 import { registerEventRoutes } from "./routes/events";
 import { registerAdminRoutes } from "./routes/admin";
@@ -215,12 +216,18 @@ async function sweep(): Promise<void> {
 
     if (paid && o.paid_at && !fin) {
       const auction = await tbGetAuction(Number(o.auction_id)).catch(() => null);
+      const money = computeOrderMoney({
+        finalPrice: o.final_price,
+        shippingFee: auction?.shipping_fee,
+        mode: resolveChargeMode(),
+      });
       fundEscrow({
         orderId,
         buyer: String(o.buyer_username ?? ""),
         seller: String(o.seller_username ?? ""),
-        itemPriceCents: toCents(Number(o.final_price ?? 0)),
-        shippingCents: toCents(Number(auction?.shipping_fee ?? 0)),
+        itemPriceCents: money.itemCents,
+        shippingCents: money.appliedShippingCents,
+        collectedCents: money.chargeCents,
         method: "sweep:backfill",
         paidAt: o.paid_at,
         actor: "system:sweep",
@@ -249,6 +256,7 @@ async function sweep(): Promise<void> {
 
 Bun.serve({
   port: PORT,
+  hostname: HOST,
   async fetch(req) {
     return handleRequest(req);
   },

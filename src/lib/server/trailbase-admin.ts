@@ -7,11 +7,14 @@
 //
 // Env vars (same as the trade engine):
 //   ADMIN_USERNAME  (default "admin")
-//   ADMIN_PASSWORD  (default "Tengasell#2025")
+//   ADMIN_PASSWORD  (required — no default; the seed password is public)
 
 const TRAILBASE = process.env.TRAILBASE_URL ?? "http://localhost:3001";
 const ADMIN_USERNAME = process.env.ADMIN_USERNAME ?? "admin";
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD ?? "Tengasell#2025";
+// No fallback. The seed password is in this repository's history, so a
+// deployment that forgets ADMIN_PASSWORD must fail loudly rather than silently
+// authenticate with a published credential.
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD ?? "";
 
 const TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // TrailBase auth_token_ttl_sec: 86400
 

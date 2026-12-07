@@ -126,6 +126,15 @@ describe("R6 — mock payments cannot approve in production", () => {
     expect(count(db, "paynow_sessions", (s) => Number(s.id) > 1)).toBe(0);
   });
 
+  it("NODE_ENV=production + PAYMENT_ENV=dev + PAYNOW_ALLOW_MOCK=1: STILL blocked", async () => {
+    env(false, true, "1");
+    (process.env as Record<string, string | undefined>).PAYMENT_ENV = "dev";
+    await loadRoutes();
+    const res = await callSandbox("approve", BUYER);
+    expect(res.status).toBe(403);
+    expect(count(db, "payments", () => true)).toBe(0);
+  });
+
   it("PAYMENT_ENV=staging (the isolated demo authority) + PAYNOW_ALLOW_MOCK=1: the sandbox flow works", async () => {
     env(false, true, "1");
     (process.env as Record<string, string | undefined>).PAYMENT_ENV = "staging";
@@ -278,6 +287,17 @@ describe("R6 — trade engine simulated-payment gate", () => {
         ALLOW_SIMULATED_PAYMENTS: "0",
       } as unknown as NodeJS.ProcessEnv),
     ).toBe(false);
+  });
+
+  it("R4 — NODE_ENV=production + PAYMENT_ENV=dev cannot enable simulated order:pay", async () => {
+    const { simulatedPaymentsAllowed, paymentEnvironment } = await import("../../mini-services/trade-engine/pay-gate");
+    const e = {
+      NODE_ENV: "production",
+      PAYMENT_ENV: "dev",
+      ALLOW_SIMULATED_PAYMENTS: "1",
+    } as unknown as NodeJS.ProcessEnv;
+    expect(paymentEnvironment(e)).toBe("production");
+    expect(simulatedPaymentsAllowed(e)).toBe(false);
   });
 
   it("R2 §4 — paymentEnvironment resolution precedence", async () => {

@@ -105,9 +105,9 @@ running more than one instance.
 | Email | `RESEND_API_KEY`, `EMAIL_FROM` |
 | WhatsApp / Messenger / Telegram | `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_ID`, `WHATSAPP_APP_SECRET`, `MESSENGER_PAGE_TOKEN`, `TELEGRAM_BOT_TOKEN` |
 | Auth | `NEXTAUTH_SECRET`, `PLATFORM_JWT_SECRET`, `TGS_INTERNAL_SECRET`, `TGS_INTERNAL_TOKEN` |
-| Staff | `ADMIN_USERNAME`, `ADMIN_PASSWORD` (change from the demo default) |
+| Staff | `ADMIN_USERNAME`, `ADMIN_PASSWORD` (set as private Fly secrets; never commit values) |
 
-All of these currently fall back to dev defaults, which is why payments run in mock mode.
+**Security prerequisite:** Remove any previously published demo credentials from Fly environment configuration. Rotate the administrator password in the authoritative TrailBase identity store and invalidate old sessions; changing `ADMIN_PASSWORD` alone may not rotate an existing seeded user's password hash. Do not share an externally reachable instance until this is verified. Set secrets through an authorized private channel. Payment simulation must use a disposable isolated staging instance only (`PAYMENT_ENV=staging`, opt-in); production must fail closed.
 
 ---
 

@@ -256,6 +256,12 @@ export function fundEscrow(input: {
   seller: string;
   itemPriceCents: number;
   shippingCents: number;
+  /**
+   * What the buyer was actually charged, in cents. When supplied it is
+   * authoritative: escrow may only ever hold the collection, and a mismatch
+   * is refused rather than silently booked (the US$33/US$41 defect).
+   */
+  collectedCents?: number;
   method?: string;
   reference?: string;
   paidAt?: string | null;
@@ -265,6 +271,13 @@ export function fundEscrow(input: {
   if (txExists(balancedTx) || orderFinanceById(input.orderId)) return { created: false };
   const cfg = getConfig();
   const gross = input.itemPriceCents + input.shippingCents;
+  if (input.collectedCents != null && input.collectedCents !== gross) {
+    throw new HttpError(
+      409,
+      `escrow amount does not match the collection (collected ${input.collectedCents}c, escrow ${gross}c)`,
+      "amount_mismatch",
+    );
+  }
   if (gross <= 0) throw new HttpError(400, "order amount must be > 0", "bad_amount");
   const fees = computeFees(input.itemPriceCents, cfg);
   const net = gross - fees.feeCents - fees.vatCents;

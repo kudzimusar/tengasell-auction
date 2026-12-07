@@ -161,7 +161,9 @@ export function AuthPage() {
                 {tr(locale, "Demo accounts (sandbox)", "デモアカウント（サンドボックス）")}
               </CardTitle>
               <CardDescription className="text-xs">
-                {tr(locale, `Password for all demo users: ${DEMO_PASSWORD}`, `全デモユーザーのパスワード: ${DEMO_PASSWORD}`)}
+                {DEMO_PASSWORD
+                  ? tr(locale, `Password for all demo users: ${DEMO_PASSWORD}`, `全デモユーザーのパスワード: ${DEMO_PASSWORD}`)
+                  : tr(locale, "Demo passwords are provisioned per environment.", "デモ用パスワードは環境ごとに発行されます。")}
               </CardDescription>
             </CardHeader>
             <CardContent>

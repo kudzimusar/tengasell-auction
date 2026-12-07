@@ -27,7 +27,11 @@ import type {
   WatchItem,
 } from "@/lib/tengasell/types";
 
-export const DEMO_PASSWORD = "Tengasell#2025";
+// Seeded persona password. Compiled out unless a build explicitly opts in:
+// the value is in this repository's history and every real deployment
+// rotates it, so shipping it invites a dead credential in the UI and a
+// published secret in the bundle.
+export const DEMO_PASSWORD = process.env.NEXT_PUBLIC_DEMO_PASSWORD ?? "";
 
 // ── deterministic pseudo-random (same sequence every run) ───────────
 function lcg(seed: number) {

@@ -28,6 +28,7 @@ import {
 } from "lucide-react";
 import { motion, useReducedMotion } from "framer-motion";
 import { bus } from "@/lib/tengasell/bus";
+import { postPaynowPoll, readTrailbaseToken } from "@/lib/tengasell/paynow-client";
 import { formatUSD } from "@/lib/tengasell/format";
 import { useI18n } from "@/lib/tengasell/i18n";
 import { useLinkProps, useRouter } from "@/lib/tengasell/router";
@@ -94,12 +95,12 @@ export default function PaynowSandboxPage({ reference }: { reference: string }) 
   const pollOnce = useCallback(async () => {
     if (!reference || redirected.current || notFound.current) return;
     try {
-      const res = await fetch("/api/paynow/poll", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reference }),
-      });
-      const body = (await res.json().catch(() => null)) as PollResponse | null;
+      // POST /api/paynow/poll is authenticated (R1): send the signed-in
+      // TrailBase token, exactly as the return page does. A bare fetch here
+      // 401s and the buyer sees "Could not reach the payment gateway".
+      const outcome = await postPaynowPoll({ reference });
+      const res = { ok: outcome.http >= 200 && outcome.http < 300, status: outcome.http };
+      const body = outcome.body as PollResponse | null;
       if (!res.ok || !body?.ok) {
         if (res.status === 404) {
           notFound.current = true;
@@ -161,9 +162,13 @@ export default function PaynowSandboxPage({ reference }: { reference: string }) 
     if (acting || phase !== "pending" || !reference) return;
     setActing(action);
     try {
+      const token = readTrailbaseToken();
       const res = await fetch("/api/paynow/sandbox", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
         body: JSON.stringify({ reference, action }),
       });
       const body = (await res.json().catch(() => null)) as

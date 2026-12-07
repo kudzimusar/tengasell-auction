@@ -54,7 +54,8 @@ import { useRouter } from "@/lib/tengasell/router";
 import { toast } from "@/hooks/use-toast";
 import { cn } from "@/lib/utils";
 
-const DEMO_PASSWORD = "Tengasell#2025";
+const DEMO_PASSWORD = process.env.NEXT_PUBLIC_DEMO_PASSWORD ?? "";
+const SHOW_DEMO_CREDENTIALS = DEMO_PASSWORD.length > 0;
 const DEMO_ACCOUNTS = [
   { username: "simba", role: "buyer" },
   { username: "rufaro", role: "seller" },
@@ -674,14 +675,15 @@ export default function SignInPage() {
           </Button>
         </form>
 
-        {/* demo credential helper (teal-tint) */}
+        {/* demo credential helper (teal-tint) — opt-in builds only */}
+        {SHOW_DEMO_CREDENTIALS && DEMO_ACCOUNTS.length > 0 && (
         <div className="mt-5 rounded-control border border-teal/25 bg-teal-tint p-3.5">
           <p className="text-label font-bold text-teal-deep">Try the demo</p>
           <p className="text-caption text-muted-foreground mt-0.5">
             buyer <code className="font-mono text-teal-deep font-bold">simba</code> ·
             seller <code className="font-mono text-teal-deep font-bold">rufaro</code> ·
             admin <code className="font-mono text-teal-deep font-bold">admin</code> —
-            password <code className="font-mono text-teal-deep font-bold">Tengasell#2025</code>
+            password <code className="font-mono text-teal-deep font-bold">{DEMO_PASSWORD}</code>
           </p>
           <div className="mt-2.5 flex flex-wrap gap-1.5">
             {DEMO_ACCOUNTS.map((acc) => (
@@ -710,6 +712,15 @@ export default function SignInPage() {
             {t("security.signin.gatedNote")}
           </p>
         </div>
+        )}
+
+        {/* the gating note is not a credential: it stays for every build */}
+        {!SHOW_DEMO_CREDENTIALS && (
+          <p className="mt-5 flex items-start gap-1.5 rounded-control border border-border bg-muted/40 p-3 text-caption text-muted-foreground">
+            <LifeBuoy className="mt-px size-3.5 shrink-0 text-teal" aria-hidden="true" />
+            {t("security.signin.gatedNote")}
+          </p>
+        )}
       </AuthCard>
     </Centered>
   );

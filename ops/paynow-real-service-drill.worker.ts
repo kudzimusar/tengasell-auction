@@ -26,6 +26,11 @@ import("../src/lib/server/paynow-order.ts")
         reference: session.reference,
       }),
     );
+    // The real settlement worker is a long-lived server process; this drill
+    // worker is not. Let the fire-and-forget finance emission leave the socket
+    // before teardown, or the duplicate-payment exception event is lost to the
+    // exit race (observed as C4 failing with audit+journal written but no event).
+    await new Promise((resolve) => setTimeout(resolve, 250));
     process.exit(0);
   })
   .catch((err: unknown) => {

@@ -15,10 +15,26 @@ export ALLOW_SIMULATED_PAYMENTS
 FOLDER_NAME="${1:?usage: launch-service.sh <folder> <port> [entry]}"
 PORT="${2:?port required}"
 ENTRY="${3:-index.ts}"
-BASE="/home/z/my-project/mini-services/${FOLDER_NAME}"
+# Anchor service paths to this script, not a recycled agent's home path.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BASE="${SCRIPT_DIR}/${FOLDER_NAME}"
+
+# Detect listeners on both macOS (lsof) and Linux (ss); do not infer
+# success from a missing Linux-only command.
+port_listening() {
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"${PORT}" -sTCP:LISTEN >/dev/null 2>&1
+  elif command -v ss >/dev/null 2>&1; then
+    ss -tln "sport = :${PORT}" 2>/dev/null | grep -q "LISTEN"
+  elif command -v nc >/dev/null 2>&1; then
+    nc -z 127.0.0.1 "${PORT}" >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
 
 # Already listening? Nothing to do.
-if ss -tln "sport = :${PORT}" 2>/dev/null | grep -q "LISTEN"; then
+if port_listening; then
   echo "[launch] ${FOLDER_NAME} already listening on :${PORT}"
   exit 0
 fi
@@ -26,13 +42,22 @@ fi
 cd "${BASE}" || { echo "[launch] folder not found: ${BASE}"; exit 1; }
 
 LOG="${BASE}/${FOLDER_NAME}.log"
-setsid nohup bun "${ENTRY}" >> "${LOG}" 2>&1 < /dev/null &
+if ! command -v bun >/dev/null 2>&1; then
+  echo "[launch] bun is required to launch ${FOLDER_NAME}" >&2
+  exit 1
+fi
+if command -v setsid >/dev/null 2>&1; then
+  setsid nohup bun "${ENTRY}" >> "${LOG}" 2>&1 < /dev/null &
+else
+  # macOS has nohup but typically does not provide setsid.
+  nohup bun "${ENTRY}" >> "${LOG}" 2>&1 < /dev/null &
+fi
 LAUNCHER_PID=$!
 
 # Give it a moment to bind, then confirm.
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   sleep 0.5
-  if ss -tln "sport = :${PORT}" 2>/dev/null | grep -q "LISTEN"; then
+  if port_listening; then
     echo "[launch] ${FOLDER_NAME} started on :${PORT} (launcher pid ${LAUNCHER_PID})"
     exit 0
   fi

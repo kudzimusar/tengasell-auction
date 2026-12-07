@@ -18,6 +18,7 @@
 
 import http from "node:http";
 import net from "node:net";
+import { createRules } from "./gateway-rules.mjs";
 
 const args = process.argv.slice(2);
 const argOf = (name, fallback) => {
@@ -27,23 +28,33 @@ const argOf = (name, fallback) => {
 
 const LISTEN = Number(argOf("--port", process.env.GATEWAY_PORT || 8080));
 const APP_PORT = Number(argOf("--app", process.env.APP_PORT || 3000));
+// Bind address. The default stays 0.0.0.0 (containers, Fly); a preview can
+// bind 127.0.0.1 so only the access gate in front of it is reachable.
+const HOST = argOf("--host", process.env.GATEWAY_HOST || "0.0.0.0");
 
-function resolveTarget(rawUrl) {
-  const url = new URL(rawUrl, "http://placeholder");
-  const transform = url.searchParams.get("XTransformPort");
-  if (transform) {
-    url.searchParams.delete("XTransformPort");
-    const qs = url.searchParams.toString();
-    return {
-      port: Number(transform),
-      path: url.pathname + (qs ? `?${qs}` : ""),
-    };
-  }
-  return { port: APP_PORT, path: rawUrl };
-}
+// Integration controls live in gateway-rules.mjs, where they are unit tested.
+// The defaults are fail-closed: finance / trust / govern are refused even when
+// no allowlist is configured, because those services trust internal headers.
+//   GATEWAY_PORT_MAP="3001=4310,3002=3002"  back services on different ports
+//   GATEWAY_ALLOW_PORTS="3001,3002"         refuse every other XTransformPort
+//   GATEWAY_ALLOW_INTERNAL=1                opt in to privileged ports (two keys)
+//   GATEWAY_TRUST_CLIENT_HEADERS=1          never for a browser-facing gateway
+const rules = createRules({
+  GATEWAY_ALLOW_PORTS: process.env.GATEWAY_ALLOW_PORTS,
+  GATEWAY_ALLOW_INTERNAL: process.env.GATEWAY_ALLOW_INTERNAL,
+  GATEWAY_TRUST_CLIENT_HEADERS: process.env.GATEWAY_TRUST_CLIENT_HEADERS,
+  GATEWAY_PORT_MAP: process.env.GATEWAY_PORT_MAP,
+  GATEWAY_APP_PORT: String(APP_PORT),
+});
+const { resolveTarget, sanitizeHeaders } = rules;
 
 const server = http.createServer((req, res) => {
-  const { port, path } = resolveTarget(req.url || "/");
+  const { port, path, blocked, reason } = resolveTarget(req.url || "/");
+  if (blocked) {
+    res.writeHead(403, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: false, error: "gateway: transform port refused", detail: reason }));
+    return;
+  }
   if (process.env.GATEWAY_LOG === "1") {
     console.log(`[gateway] ${req.method} :${port} ${path}`);
   }
@@ -54,7 +65,7 @@ const server = http.createServer((req, res) => {
       port,
       method: req.method,
       path,
-      headers: { ...req.headers, host: `127.0.0.1:${port}` },
+      headers: { ...sanitizeHeaders(req.headers), host: `127.0.0.1:${port}` },
     },
     (upstream) => {
       if (process.env.GATEWAY_LOG === "1") {
@@ -81,9 +92,13 @@ const server = http.createServer((req, res) => {
 
 // WebSocket / HTTP upgrade (socket.io trade engine on 3002).
 server.on("upgrade", (req, socket, head) => {
-  const { port, path } = resolveTarget(req.url || "/");
+  const { port, path, blocked } = resolveTarget(req.url || "/");
+  if (blocked) {
+    socket.destroy();
+    return;
+  }
   const upstream = net.connect(port, "127.0.0.1", () => {
-    const headers = Object.entries(req.headers)
+    const headers = Object.entries(sanitizeHeaders(req.headers))
       .filter(([k]) => k.toLowerCase() !== "host")
       .map(([k, v]) => `${k}: ${v}`)
       .join("\r\n");
@@ -97,7 +112,11 @@ server.on("upgrade", (req, socket, head) => {
   upstream.on("error", () => socket.destroy());
 });
 
-server.listen(LISTEN, () => {
-  console.log(`tengasell gateway on http://127.0.0.1:${LISTEN} → app :${APP_PORT}`);
+server.listen(LISTEN, HOST, () => {
+  console.log(`tengasell gateway on http://${HOST}:${LISTEN} → app :${APP_PORT}`);
   console.log(`  ?XTransformPort=3001 → Trailbase · 3002 trade engine · 3004 GIS …`);
+  console.log(
+    `  allowlist: ${rules.allow ? [...rules.allow].join(",") : "(unset — internal ports refused)"}` +
+      ` · internal: ${rules.allowInternal ? "OPTED IN" : "refused"}`
+  );
 });

@@ -36,9 +36,18 @@
 import { createServer } from "node:http";
 import { Server, type Socket } from "socket.io";
 import { simulatedPaymentsAllowed } from "./pay-gate";
+import { resolveServicePort } from "../service-port";
+import { computeOrderMoney, resolveChargeMode, settlementReference } from "./order-money";
 
-const PORT = 3002;
-const TRAILBASE = "http://localhost:3001";
+// Portable: port and TrailBase origin are configuration, not constants. A
+// non-default TrailBase port previously sent every record call to :3001.
+// Service-scoped port. PORT is the container's PUBLIC port (the gateway binds
+// it), so inheriting it here would make the engine fight the gateway and the
+// finance service for 8080. TRADE_ENGINE_PORT is the only override.
+const PORT = resolveServicePort(process.env, "TRADE_ENGINE_PORT", 3002);
+// Internal service — loopback only. The gateway is the single public port.
+const HOST = process.env.TRADE_ENGINE_HOST ?? "127.0.0.1";
+const TRAILBASE = process.env.TRAILBASE_URL ?? "http://localhost:3001";
 
 // RPC acknowledgement callback shape (client → server events respond with
 // a single JSON payload, e.g. { ok: false, error: "..." } or { ok: true, ... }).
@@ -1237,7 +1246,7 @@ io.on("connection", (socket: Socket) => {
           "Your offer was declined",
           `${auction.title}: the seller declined US$${offer.amount}.`,
           `#/item/${auction.id}`,
-        });
+        );
         commsEvent({
           userId: offer.buyer_username,
           eventKey: "offer.responded",
@@ -1933,33 +1942,63 @@ io.on("connection", (socket: Socket) => {
       if (order.status !== "pending_payment")
         return ack?.({ ok: false, error: "This order is not awaiting payment." });
       const method = String(data?.method ?? "ecocash");
-      const reference =
-        String(data?.reference ?? "") ||
-        `${method.toUpperCase()}-${Math.floor(Math.random() * 9000 + 1000)}`;
-      await updateRecord("orders", orderId, {
-        status: "paid",
-        paid_at: nowIso(),
-        updated_at: nowIso(),
+      // One money model for charge, payment record and escrow (order-money.ts).
+      // A phone number must never become the stored payment reference, so a
+      // synthetic one is minted when the caller supplies PII or nothing.
+      const payAuction = await getRecord("auctions", Number(order.auction_id)).catch(() => null);
+      const money = computeOrderMoney({
+        finalPrice: order.final_price,
+        shippingFee: payAuction?.shipping_fee,
+        mode: resolveChargeMode(),
       });
-      await createRecord("payments", {
+      if (money.chargeCents <= 0) {
+        return ack?.({ ok: false, error: "This order has no payable amount." });
+      }
+      const reference = settlementReference({
+        method,
+        orderId,
+        supplied: data?.reference,
+      });
+      const amountMajor = money.chargeCents / 100;
+
+      // Write order matters: the payment row is created FIRST (pending), so a
+      // failure can never leave a paid order with no payment record. If the
+      // order flip fails the intent is voided; if the final settle fails the
+      // row stays pending and is reconcilable by reference.
+      const paymentId = await createRecord("payments", {
         order_id: orderId,
         user: user.id,
         method,
-        amount: order.final_price,
-        status: "settled",
+        amount: amountMajor,
+        status: "pending",
         reference,
         created_at: nowIso(),
       });
-      // Finance (12-b): fund escrow for this payment — item price + the
-      // auction's shipping fee (§G: buyer pays win price + shipping).
-      // Fire-and-forget; the finance sweep backfills if this is missed.
-      const payAuction = await getRecord("auctions", Number(order.auction_id)).catch(() => null);
+      if (paymentId == null) {
+        return ack?.({ ok: false, error: "Could not record the payment — please retry." });
+      }
+      try {
+        await updateRecord("orders", orderId, {
+          status: "paid",
+          paid_at: nowIso(),
+          updated_at: nowIso(),
+        });
+      } catch (err) {
+        await updateRecord("payments", paymentId, { status: "void" }).catch(() => {});
+        throw err;
+      }
+      await updateRecord("payments", paymentId, { status: "settled" });
+
+      // Finance (12-b): fund escrow with exactly what was collected. The
+      // collected amount is asserted, so a divergence fails loudly instead of
+      // silently holding more liability than the marketplace took in.
       financeEvent("order.paid", {
         orderId,
         buyer: order.buyer_username,
         seller: order.seller_username,
-        itemPrice: Number(order.final_price ?? 0),
-        shipping: Number(payAuction?.shipping_fee ?? 0),
+        itemPrice: money.itemCents / 100,
+        shipping: money.appliedShippingCents / 100,
+        collectedCents: money.chargeCents,
         method,
         reference,
       });
@@ -1967,7 +2006,7 @@ io.on("connection", (socket: Socket) => {
         order.seller_user,
         "order",
         "Payment received",
-        `${order.auction_title} — US$${order.final_price}. Dispatch within 3 days (SLA).`,
+        `${order.auction_title} — US$${amountMajor.toFixed(2)}. Dispatch within 3 days (SLA).`,
         `#/orders/${orderId}`,
       );
       await audit(user.id, "order:pay", "orders", orderId, "web", { method, reference });
@@ -2119,8 +2158,8 @@ io.on("connection", (socket: Socket) => {
 });
 
 // ── boot ─────────────────────────────────────────────────────────────
-httpServer.listen(PORT, "0.0.0.0", () => {
-  console.log(`[trade-engine] listening on :${PORT}`);
+httpServer.listen(PORT, HOST, () => {
+  console.log(`[trade-engine] listening on ${HOST}:${PORT}`);
   void (async () => {
     try {
       adminToken = await tbLogin();

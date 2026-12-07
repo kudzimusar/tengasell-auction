@@ -98,8 +98,9 @@ POST /api/auth/v1/logout     (Bearer) — invalidates the session`;
 
 const LOGIN_CURL = `curl -X POST 'https://<host>/api/auth/v1/login?XTransformPort=3001' \\
   -H 'Content-Type: application/json' \\
-  -d '{"username":"simba","password":"Tengasell#2025"}'
-# demo account — every seeded persona uses the same password`;
+  -d '{"username":"simba","password":"<your-password>"}'
+# sign in with the account provisioned for your environment. Seeded demo
+# credentials are rotated per deployment and are not published here.`;
 
 const SOCKET_JS = `import { io } from "socket.io-client";
 
@@ -198,7 +199,7 @@ PAYNOW_RESULT_URL=https://<host>/api/paynow/callback  # webhook (hash-verified)`
 const PAYNOW_CURL = `# 1 · login as the buyer (through the gateway, as usual)
 TOKEN=$(curl -s -X POST 'https://<host>/api/auth/v1/login?XTransformPort=3001' \\
   -H 'Content-Type: application/json' \\
-  -d '{"username":"simba","password":"Tengasell#2025"}' | jq -r .auth_token)
+  -d '{"username":"simba","password":"<your-password>"}' | jq -r .auth_token)
 
 # 2 · start a Paynow payment (Next.js route — NO XTransformPort)
 curl -s -X POST 'https://<host>/api/paynow/initiate' \\
