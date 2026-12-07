@@ -99,7 +99,13 @@ async function req(
 }
 
 const adminToken = await login(process.env.ADMIN_USERNAME!, process.env.ADMIN_PASSWORD!);
-const nonadminToken = await login("takudzwa", "Tengasell#2025"); // seeded persona, non-admin
+// Seeded persona, non-admin. Overridable so the drill can run against an
+// instance whose demo passwords were rotated (the published seed value must
+// not be reused on any instance reachable outside this machine).
+const nonadminToken = await login(
+  process.env.DRILL_PERSONA_USERNAME ?? "takudzwa",
+  process.env.DRILL_PERSONA_PASSWORD ?? "Tengasell#2025",
+);
 
 async function adminReq(path: string, init: { method: string; body?: unknown }): Promise<RawRes> {
   return req(path, { ...init, token: adminToken });

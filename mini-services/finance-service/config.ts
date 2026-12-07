@@ -4,7 +4,9 @@
 // model config (§G). Runtime overrides live in the `config` table and are
 // managed via GET/POST /admin/config.
 
-export const PORT = 3006;
+export const PORT = Number(process.env.PORT ?? 3006);
+/** Internal money service — loopback only, never network-facing. */
+export const HOST = process.env.FINANCE_HOST ?? "127.0.0.1";
 export const DB_PATH =
   process.env.FINANCE_DB_PATH ?? "/home/z/my-project/db/finance.db";
 

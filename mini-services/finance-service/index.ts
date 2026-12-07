@@ -17,7 +17,7 @@
 //   · reverses escrow for cancelled orders,
 //   · refreshes the cached seller balances.
 
-import { PORT, DB_PATH, INTERNAL_TOKEN } from "./config";
+import { PORT, HOST, DB_PATH, INTERNAL_TOKEN } from "./config";
 import { all, scalar } from "./db"; // module load runs idempotent migrations
 import { HttpError, type Ctx, type Method, type RouteHandler } from "./http";
 import { toCents } from "./util";
@@ -249,6 +249,7 @@ async function sweep(): Promise<void> {
 
 Bun.serve({
   port: PORT,
+  hostname: HOST,
   async fetch(req) {
     return handleRequest(req);
   },

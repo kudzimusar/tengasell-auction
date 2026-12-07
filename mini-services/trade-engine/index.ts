@@ -37,8 +37,12 @@ import { createServer } from "node:http";
 import { Server, type Socket } from "socket.io";
 import { simulatedPaymentsAllowed } from "./pay-gate";
 
-const PORT = 3002;
-const TRAILBASE = "http://localhost:3001";
+// Portable: port and TrailBase origin are configuration, not constants. A
+// non-default TrailBase port previously sent every record call to :3001.
+const PORT = Number(process.env.PORT ?? 3002);
+// Internal service — loopback only. The gateway is the single public port.
+const HOST = process.env.TRADE_ENGINE_HOST ?? "127.0.0.1";
+const TRAILBASE = process.env.TRAILBASE_URL ?? "http://localhost:3001";
 
 // RPC acknowledgement callback shape (client → server events respond with
 // a single JSON payload, e.g. { ok: false, error: "..." } or { ok: true, ... }).
@@ -1237,7 +1241,7 @@ io.on("connection", (socket: Socket) => {
           "Your offer was declined",
           `${auction.title}: the seller declined US$${offer.amount}.`,
           `#/item/${auction.id}`,
-        });
+        );
         commsEvent({
           userId: offer.buyer_username,
           eventKey: "offer.responded",
@@ -2119,8 +2123,8 @@ io.on("connection", (socket: Socket) => {
 });
 
 // ── boot ─────────────────────────────────────────────────────────────
-httpServer.listen(PORT, "0.0.0.0", () => {
-  console.log(`[trade-engine] listening on :${PORT}`);
+httpServer.listen(PORT, HOST, () => {
+  console.log(`[trade-engine] listening on ${HOST}:${PORT}`);
   void (async () => {
     try {
       adminToken = await tbLogin();
