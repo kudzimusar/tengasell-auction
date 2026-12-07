@@ -5,7 +5,7 @@ Every service binds **loopback only**; the single public entry point is an
 access-gated tunnel. Nothing here touches the production Fly app, live money,
 or the published seed credentials.
 
-- Public URL (this round): `https://fundamentals-reservation-dam-darwin.trycloudflare.com`
+- Public URL (this round): `https://correlation-leasing-drinks-reid.trycloudflare.com`
   — quick tunnels are ephemeral; a new hostname is minted per tunnel and the old
   one stops resolving. Revoking the tunnel is the revocation step.
 - Stack root: `/tmp/paynow-r4-integ`
@@ -41,6 +41,19 @@ set -a; . ./staging/gate.env; set +a           # gate credentials
 ./start-gate.sh                                # access gate :4350
 ./start-tunnel.sh                              # cloudflared quick tunnel
 ```
+
+Quick tunnels are ephemeral — Cloudflare reclaims a hostname within hours and
+the old URL stops resolving while `cloudflared` may still be running. Use the
+supervisor instead of the individual scripts when re-publishing:
+
+```bash
+ops/preview/stack-up.sh            # starts whatever is down, fresh tunnel, prints the URL
+ops/preview/stack-up.sh --no-tunnel  # local only
+```
+
+It writes the live hostname to `staging/public-url.txt` and always provisions a
+new one, so "the URL" is whatever that file says — never assume the previously
+shared hostname still works.
 
 TrailBase is started from `/tmp/paynow-r4-integ/tools/tb/trail` against
 `/tmp/paynow-r4-integ/staging/traildepot` (U1–U9 migrations + built-in schema).

@@ -11,7 +11,7 @@ Every number below was produced on the exact SHA named in §0.
 | R4 correction | Draft PR #25 @ `e89d6f5`, 8 commits, cherry-picked conflict-free onto `28c42d1` |
 | Moderator gate fix | `3785d00` (+ `29201f7`, `04a93ce`) — malformed-cookie crash |
 | This round | `feat/tengasell-paynow-r4-integration` — see PR #26 for the exact head |
-| Preview URL | `https://fundamentals-reservation-dam-darwin.trycloudflare.com` (quick tunnel → access gate `:4350`) |
+| Preview URL | `https://correlation-leasing-drinks-reid.trycloudflare.com` (quick tunnel → access gate `:4350`) |
 
 The previous preview hostname expired with its tunnel (quick tunnels are
 ephemeral). The new one fronts the same access gate with the same controls; the
