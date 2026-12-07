@@ -67,6 +67,10 @@ export interface DbState {
   failOnce: { paymentsInsert?: boolean; orderPatch?: boolean; notificationInsert?: boolean };
   /** Persistent failure switches — simulated outages / unrecoverable states. */
   failAlways: { notificationInsert?: boolean };
+  /** R3 §4 deterministic-interleave barrier: when armed, POSTs to
+   *  paynow_order_settled block (both racing workers parked at the exact
+   *  arbitration point) until the test releases the latch. */
+  markerBarrier?: { armed: boolean; waiting: Array<() => void> };
   calls: { method: string; url: string; body?: string }[];
 }
 
@@ -108,6 +112,7 @@ export function createDb(seeds?: { orders?: OrderSeed[]; sessions?: SessionSeed[
       notifications: [],
       audit_events: [],
       paynow_settlements: [],
+      paynow_settlement_claims: [],
       paynow_order_settled: [],
       auctions: [{ id: 1, shipping_fee: 0 }],
     },
@@ -261,15 +266,36 @@ export function installFetchMock(db: DbState): void {
 
     if (method === "POST") {
       const row = body ? (JSON.parse(body) as Record<string, unknown>) : {};
+      // R3 §4 — the deterministic-interleave barrier: park BOTH racing
+      // workers at the marker-arbitration point (each has claimed and
+      // validated, exactly at the previously-vulnerable write window)
+      // BEFORE the uniqueness arbitration; releasing the latch lets the
+      // UNIQUE(order_id) constraint decide the single winner, exactly as
+      // the real database would serialize the two inserts.
+      if (collection === "paynow_order_settled" && db.markerBarrier?.armed) {
+        await new Promise<void>((resolve) => db.markerBarrier!.waiting.push(resolve));
+      }
       // UNIQUE(reference) on paynow_sessions / paynow_settlements — the
-      // atomic settlement claim depends on this.
+      // atomic settlement claim slot.
       if (collection === "paynow_sessions" || collection === "paynow_settlements") {
         const dup = table.some((r) => r.reference === row.reference);
         if (dup) return jsonRes({ error: "unique violation" }, 409);
       }
-      // R2 §2/§3 — DB-enforced uniqueness mirrors (migration U1000000008):
+      // R3 §3 — the append-only claim ledger: UNIQUE(reference, epoch) is
+      // the database-atomic compare-and-swap that admits exactly one
+      // claimant per epoch (fresh acquisition AND expired-lease takeover).
+      if (collection === "paynow_settlement_claims") {
+        const dup = table.some(
+          (r) =>
+            r.reference === row.reference &&
+            Number(r.epoch) === Number(row.epoch),
+        );
+        if (dup) return jsonRes({ error: "unique violation" }, 409);
+      }
+      // R2 §2/R3 §4 — DB-enforced uniqueness mirrors (migration U8):
       //   · paynow_order_settled: order_id PRIMARY KEY + UNIQUE(reference)
-      //     — the order-level settlement invariant.
+      //     — the order-level arbitration BEFORE any financially
+      //     significant write (marker-first).
       //   · payments: partial UNIQUE index on non-empty reference
       //     (classic-method rows keep the '' default, outside the index).
       if (collection === "paynow_order_settled") {
@@ -302,9 +328,11 @@ export function installFetchMock(db: DbState): void {
     }
 
     if (method === "DELETE" && idStr) {
-      // Claim takeover is DELETE + re-INSERT on the UNIQUE(reference) row —
-      // the unique index is the compare-and-swap arbiter. A missing row
-      // answers 404 so a racing taker can tell it lost.
+      // Generic DELETE — kept for completeness only. The R3 §3 claim
+      // protocol NEVER issues a DELETE (the committed ACL for
+      // paynow_settlements / paynow_settlement_claims does not grant it
+      // and payment evidence is never destroyed); tests assert no DELETE
+      // leaves the settlement plane.
       const idx = table.findIndex((r) => String(r.id) === idStr);
       if (idx === -1) return jsonRes({ error: "not found" }, 404);
       table.splice(idx, 1);
