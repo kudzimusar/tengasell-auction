@@ -19,6 +19,7 @@
 import http from "node:http";
 import net from "node:net";
 import crypto from "node:crypto";
+import { parseCookies } from "./gate-cookies.mjs";
 
 const GATE_PORT = Number(process.env.GATE_PORT ?? 4350);
 const UPSTREAM = process.env.GATE_UPSTREAM ?? "127.0.0.1:4340";
@@ -79,14 +80,6 @@ function verifyCookie(value) {
   return data;
 }
 
-function parseCookies(header) {
-  const out = {};
-  for (const part of String(header ?? "").split(";")) {
-    const i = part.indexOf("=");
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
-  }
-  return out;
-}
 
 const isSecure = (req) => String(req.headers["x-forwarded-proto"] ?? "").split(",")[0].trim() === "https";
 
