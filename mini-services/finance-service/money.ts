@@ -12,12 +12,23 @@
 //     CNL-<orderId>, CBK-<chargebackId>, FEA-<n>) — replays are no-ops.
 //   · Revenue recognition: FVF + VAT on fee are booked at ESCROW RELEASE,
 //     not at payment (FIN-013 policy).
+//   · ZERO-VALUE LEDGER TREATMENT (READINESS-01): a zero-value leg is a
+//     no-op and is OMITTED — it is never an error and never a booked row
+//     (ledger_entries CHECK(amount_cents > 0) enforces the same law at the
+//     storage layer). A synthetic 0% VAT therefore books no VAT leg at all,
+//     and the transaction stays balanced because omitted legs contribute 0
+//     to both the debit and the credit side.
+//   · VERSIONED COMMERCIAL POLICY (READINESS-01): the live `config` is the
+//     editable working copy; every order stamps the immutable policy
+//     version that governed its fee computation onto order_finance —
+//     historical versions are preserved verbatim, and releases re-derive
+//     their split from the GOVERNING version, not the current one.
 
 import { all, get, insert, run, scalar, inTransaction } from "./db";
 import { HttpError } from "./http";
 import { nowIso, toIsoOut } from "./util";
 
-// ── Config ─────────────────────────────────────────────────────────────
+// ── Config ─────────────────────────────────────────────────────
 
 export interface MoneyConfig {
   fee_pct: number;
@@ -53,7 +64,81 @@ export function setConfigKey(key: string, value: number | string): void {
   );
 }
 
-// ── Fee engine (COM-013/COM-014) ───────────────────────────────────────
+// ── Versioned commercial policy (READINESS-01) ─────────────────────
+
+export interface PolicyVersionRow {
+  version: number;
+  snapshot: string;
+  fee_pct: number;
+  vat_pct: number;
+  fee_cap_usd: number;
+  effective_at: string;
+  superseded_at: string | null;
+  created_at: string;
+}
+
+/** Parse a policy snapshot JSON into a full MoneyConfig (defensive). */
+function parseSnapshot(snapshot: string): MoneyConfig {
+  const merged = { ...getConfig(), ...(JSON.parse(snapshot) as Record<string, unknown>) };
+  return merged as unknown as MoneyConfig;
+}
+
+/** The version currently in force, or null when none has been recorded yet. */
+export function activePolicyVersion(): PolicyVersionRow | null {
+  return get<PolicyVersionRow>(
+    `SELECT * FROM commercial_policy_versions WHERE superseded_at IS NULL ORDER BY version DESC LIMIT 1`,
+  );
+}
+
+export function policyVersionById(version: number): PolicyVersionRow | null {
+  return get<PolicyVersionRow>(
+    `SELECT * FROM commercial_policy_versions WHERE version = ?`,
+    [version],
+  );
+}
+
+/** All preserved versions, oldest first (historical evidence). */
+export function policyHistory(): PolicyVersionRow[] {
+  return all<PolicyVersionRow>(
+    `SELECT * FROM commercial_policy_versions ORDER BY version ASC`,
+  );
+}
+
+/**
+ * Record the config currently in force as an immutable policy version.
+ * Idempotent: when the active version's snapshot already equals the live
+ * config, nothing is written. When the live config has drifted (admin
+ * edit at runtime), a NEW version row is appended and the predecessor is
+ * stamped superseded_at — historical rows are never mutated further.
+ */
+export function ensurePolicyVersion(): PolicyVersionRow {
+  const cfg = getConfig();
+  const snapshot = JSON.stringify(cfg);
+  const active = activePolicyVersion();
+  if (active && active.snapshot === snapshot) return active;
+  if (active && active.superseded_at == null) {
+    run(`UPDATE commercial_policy_versions SET superseded_at = ? WHERE version = ?`, [
+      nowIso(),
+      active.version,
+    ]);
+  }
+  return get<PolicyVersionRow>(
+    `INSERT INTO commercial_policy_versions(snapshot, fee_pct, vat_pct, fee_cap_usd, effective_at)
+     VALUES(?, ?, ?, ?, ?) RETURNING *`,
+    [snapshot, Number(cfg.fee_pct), Number(cfg.vat_pct), Number(cfg.fee_cap), nowIso()],
+  )!;
+}
+
+/**
+ * The policy that governs one order: its stamped version when present,
+ * otherwise the active version, otherwise the live config (legacy rows).
+ */
+export function governingPolicy(row: { policy_version: number | null }): PolicyVersionRow | null {
+  if (row.policy_version != null) return policyVersionById(row.policy_version);
+  return activePolicyVersion();
+}
+
+// ── Fee engine (COM-013/COM-014) ───────────────────────────────
 
 export function sellerAccount(username: string): string {
   return `seller_balance:${username.toLowerCase()}`;
@@ -81,7 +166,7 @@ function toCents(usd: number): number {
   return Math.round(usd * 100);
 }
 
-// ── Double-entry ledger writer ─────────────────────────────────────────
+// ── Double-entry ledger writer ─────────────────────────────────
 
 export interface LedgerLeg {
   account: string;
@@ -105,14 +190,20 @@ export function txExists(balancedTx: string): boolean {
   return !!get(`SELECT id FROM ledger_entries WHERE balanced_tx = ? LIMIT 1`, [balancedTx]);
 }
 
-/** Post one balanced transaction atomically. Fails when unbalanced. */
+/** Post one balanced transaction atomically. Fails when unbalanced.
+ *  Zero-value legs are OMITTED (a no-op books nothing); the remaining legs
+ *  must still balance. A transaction whose legs are all zero books no rows
+ *  at all. */
 export function postTransaction(tx: LedgerTx): void {
-  if (tx.legs.length < 2) {
-    throw new HttpError(500, `ledger tx ${tx.balancedTx} needs ≥2 legs`, "unbalanced");
+  // READINESS-01 zero-value treatment: filter first, validate after.
+  const legs = tx.legs.filter((leg) => Number(leg.amountCents) > 0);
+  if (legs.length === 0) return; // nothing value-changing to book
+  if (legs.length < 2) {
+    throw new HttpError(500, `ledger tx ${tx.balancedTx} needs ≥2 non-zero legs`, "unbalanced");
   }
   let debits = 0;
   let credits = 0;
-  for (const leg of tx.legs) {
+  for (const leg of legs) {
     if (!Number.isInteger(leg.amountCents) || leg.amountCents <= 0) {
       throw new HttpError(500, `ledger tx ${tx.balancedTx} has an invalid leg amount`, "unbalanced");
     }
@@ -127,7 +218,7 @@ export function postTransaction(tx: LedgerTx): void {
     );
   }
   inTransaction(() => {
-    for (const leg of tx.legs) {
+    for (const leg of legs) {
       insert(
         `INSERT INTO ledger_entries(ts, order_ref, payout_ref, tx_type, account, direction, amount_cents, counter_account, memo, actor, balanced_tx)
          VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -149,7 +240,7 @@ export function postTransaction(tx: LedgerTx): void {
   });
 }
 
-// ── Account balances (derived from the ledger) ─────────────────────────
+// ── Account balances (derived from the ledger) ─────────────────────
 
 /** Net signed balance (credits − debits) of one account, in cents. */
 export function accountBalance(account: string): number {
@@ -203,7 +294,7 @@ function refreshAllSellerBalances(): void {
   for (const r of rows) refreshSellerBalance(r.username);
 }
 
-// ── Escrow lifecycle ───────────────────────────────────────────────────
+// ── Escrow lifecycle ───────────────────────────────────────────
 
 export interface OrderFinanceRow {
   order_id: number;
@@ -221,6 +312,8 @@ export interface OrderFinanceRow {
   released_at: string | null;
   created_at: string;
   updated_at: string | null;
+  /** READINESS-01: the immutable commercial policy version governing this order. */
+  policy_version: number | null;
 }
 
 export function orderFinanceById(orderId: number): OrderFinanceRow | null {
@@ -240,6 +333,7 @@ export function orderFinanceOut(r: OrderFinanceRow): Record<string, unknown> {
     netToSellerCents: r.net_to_seller_cents,
     refundedCents: r.refunded_cents,
     status: r.status,
+    policyVersion: r.policy_version,
     disputeWindowEnds: toIsoOut(r.dispute_window_ends),
     releasedAt: toIsoOut(r.released_at),
     createdAt: toIsoOut(r.created_at),
@@ -279,6 +373,9 @@ export function fundEscrow(input: {
     );
   }
   if (gross <= 0) throw new HttpError(400, "order amount must be > 0", "bad_amount");
+  // READINESS-01: pin the immutable commercial policy version that governs
+  // this order's fee computation BEFORE the amounts are derived from it.
+  const policy = ensurePolicyVersion();
   const fees = computeFees(input.itemPriceCents, cfg);
   const net = gross - fees.feeCents - fees.vatCents;
   const paidAt = input.paidAt ?? nowIso();
@@ -327,8 +424,8 @@ export function fundEscrow(input: {
   );
 
   insert(
-    `INSERT INTO order_finance(order_id, buyer, seller, item_price_cents, shipping_cents, escrow_cents, fee_cents, vat_cents, net_to_seller_cents, status, created_at)
-     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'holding', ?)`,
+    `INSERT INTO order_finance(order_id, buyer, seller, item_price_cents, shipping_cents, escrow_cents, fee_cents, vat_cents, net_to_seller_cents, status, created_at, policy_version)
+     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 'holding', ?, ?)`,
     [
       input.orderId,
       input.buyer,
@@ -340,6 +437,7 @@ export function fundEscrow(input: {
       fees.vatCents,
       net,
       nowIso(),
+      policy.version,
     ],
   );
   refreshSellerBalance(input.seller);
@@ -379,7 +477,14 @@ export function releaseEscrow(orderId: number, actor = "system:sweep"): boolean 
     row.refunded_cents > 0
       ? Math.round(row.fee_cents * (row.escrow_cents / originalGross))
       : row.fee_cents;
-  const vat = Math.round(fee * getConfig().vat_pct);
+  // READINESS-01: the split is derived from the GOVERNING policy version —
+  // the immutable snapshot stamped on this order at funding time — never
+  // from the live config, so a mid-flight policy change cannot reprice an
+  // already-funded order (historical policy preservation).
+  const governing = governingPolicy(row);
+  const vatPct =
+    governing != null ? Number(parseSnapshot(governing.snapshot).vat_pct) : Number(getConfig().vat_pct);
+  const vat = Math.round(fee * vatPct);
   const net = row.escrow_cents - fee - vat;
 
   postTransaction({
@@ -414,7 +519,7 @@ export function releaseEscrow(orderId: number, actor = "system:sweep"): boolean 
         direction: "credit",
         amountCents: vat,
         counterAccount: "escrow_liability",
-        memo: `VAT (15%) on FVF for order #${orderId}`,
+        memo: `VAT (${(vatPct * 100).toFixed(0)}%) on FVF for order #${orderId} — policy v${governing?.version ?? "live"}`,
       },
     ],
   });
@@ -466,7 +571,7 @@ export function cancelEscrow(orderId: number, actor = "system:engine", reason?: 
   return true;
 }
 
-// ── Refunds (COM-010/COM-011/FIN-005/FIN-011) ──────────────────────────
+// ── Refunds (COM-010/COM-011/FIN-005/FIN-011) ──────────────────────
 
 export interface RefundRow {
   id: number;
@@ -644,7 +749,7 @@ export function processRefund(refund: RefundRow, approvedBy: string): void {
   refreshSellerBalance(row.seller);
 }
 
-// ── Featured listing fee (COM-013: featured US$2 + VAT) ────────────────
+// ── Featured listing fee (COM-013: featured US$2 + VAT) ────────────
 
 export function chargeFeaturedFee(username: string, auctionRef: string, balancedTx: string): boolean {
   if (txExists(balancedTx)) return false;
@@ -682,7 +787,7 @@ export function chargeFeaturedFee(username: string, auctionRef: string, balanced
   return true;
 }
 
-// ── Integrity verifier (FIN-009) ───────────────────────────────────────
+// ── Integrity verifier (FIN-009) ───────────────────────────────
 
 export function verifyLedger(): { ok: boolean; transactions: number; failures: { balancedTx: string; delta: number }[] } {
   const rows = all<{ balanced_tx: string; delta: number }>(
@@ -696,7 +801,7 @@ export function verifyLedger(): { ok: boolean; transactions: number; failures: {
   return { ok: failures.length === 0, transactions: rows.length, failures };
 }
 
-// ── Stats (EXE-002/FIN-019) ────────────────────────────────────────────
+// ── Stats (EXE-002/FIN-019) ──────────────────────────────────────
 
 export function financeStats(): Record<string, unknown> {
   const cfg = getConfig();
