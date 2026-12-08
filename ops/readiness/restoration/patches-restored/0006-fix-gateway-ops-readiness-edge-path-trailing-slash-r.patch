@@ -1,0 +1,227 @@
+From 56733192dc8b340a28d3ae9848972ecfd97dde0a Mon Sep 17 00:00:00 2001
+From: Z User <z@container>
+Date: Tue, 8 Dec 2026 03:30:46 +0000
+Subject: [PATCH 6/7] fix(gateway)+ops(readiness): edge-path trailing-slash
+ regression + journey winner fix + drivers
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- normalizeEdgePath now PRESERVES a trailing slash: socket.io mounts on
+  "/socket.io/" and the collapsed "/socket.io" 404'd upstream — the WS/
+  polling handshake died at the edge (caught live by the isolated journey)
+- 18th gateway-rules regression test pins the transform path shape
+- journey winner assertion corrected: the bid design's own anti-snipe late
+  bid (buyer1 max 95 > standing 90) legitimately makes buyer1 the winner
+- deliver-release + stack-restart drivers + socket probe utility
+---
+ ops/readiness/deliver-release.mjs | 70 +++++++++++++++++++++++++++++++
+ ops/readiness/journey.mjs         |  5 ++-
+ ops/readiness/socktest.mjs        |  6 ++++
+ ops/readiness/stack-restart.sh    | 47 +++++++++++++++++++++
+ scripts/gateway-rules.mjs         |  7 +++-
+ scripts/gateway-rules.test.mjs    | 14 +++++++
+ 6 files changed, 147 insertions(+), 2 deletions(-)
+ create mode 100644 ops/readiness/deliver-release.mjs
+ create mode 100644 ops/readiness/socktest.mjs
+ create mode 100755 ops/readiness/stack-restart.sh
+
+diff --git a/ops/readiness/deliver-release.mjs b/ops/readiness/deliver-release.mjs
+new file mode 100644
+index 0000000..1289248
+--- /dev/null
++++ b/ops/readiness/deliver-release.mjs
+@@ -0,0 +1,70 @@
++// TENGASELL-BACKEND-READINESS-01 §4A — ship → deliver → release observer.
++// Seller dispatches (order:ship), buyer confirms delivery (order:deliver),
++// finance opens the dispute window; we then fast-forward the disposable DB's
++// dispute_window_ends so the 60s sweep releases the escrow under §4A and the
++// version-gated ledger split becomes observable.
++import { io } from "socket.io-client";
++import sqlite3 from "node:sqlite";
++
++const GW = "http://127.0.0.1:4340";
++const PASSWORD = "Readiness#2026";
++const FIN = "/home/z/tgs-integ/staging/db/finance.db";
++
++const orderId = Number(process.argv[2] ?? 6);
++const buyer = process.argv[3] ?? "readybuyer01";
++const seller = process.argv[4] ?? "readyseller01";
++
++const login = async (name) =>
++  (await fetch(`${GW}/api/auth/v1/login?XTransformPort=3001`, {
++    method: "POST",
++    headers: { "Content-Type": "application/json" },
++    body: JSON.stringify({ username: name, password: PASSWORD }),
++  }).then((r) => r.json())).auth_token;
++
++const buyerTok = await login(buyer);
++const sellerTok = await login(seller);
++
++const emitAck = (s, event, data) =>
++  new Promise((resolve) => {
++    let done = false;
++    const t = setTimeout(() => { if (!done) { done = true; resolve({ ok: false, error: "ack timeout" }); } }, 12000);
++    s.emit(event, data, (r) => { if (!done) { done = true; clearTimeout(t); resolve(r ?? { ok: false }); } });
++  });
++
++const mkSock = (token) =>
++  new Promise((res, rej) => {
++    const s = io(`${GW}/?XTransformPort=3002`, { auth: { token }, transports: ["websocket", "polling"] });
++    s.on("connect", () => res(s));
++    s.on("connect_error", rej);
++    setTimeout(() => rej(new Error("socket timeout")), 8000);
++  });
++
++// 1. seller ships
++const ss = await mkSock(sellerTok);
++console.log("[ship]", JSON.stringify(await emitAck(ss, "order:ship", { orderId, carrier: "SwiftExpress", tracking: "TRK123456" })));
++ss.disconnect();
++
++// 2. buyer confirms delivery
++const bs = await mkSock(buyerTok);
++console.log("[deliver]", JSON.stringify(await emitAck(bs, "order:deliver", { orderId })));
++bs.disconnect();
++
++// 3. dispute window now open (escrow_days default) — fast-forward the
++//    disposable store so the next finance sweep (60s) releases under §4A.
++const db = new sqlite3.DatabaseSync(FIN);
++const before = db.prepare("SELECT dispute_window_ends FROM order_finance WHERE order_id=?").get(orderId);
++console.log("[dispute-window]", JSON.stringify(before));
++db.exec(`UPDATE order_finance SET dispute_window_ends = datetime('now','-1 second') WHERE order_id = ${orderId}`);
++console.log("[fast-forward]", "dispute_window_ends set to past — waiting for the finance sweep");
++db.close();
++
++await new Promise((r) => setTimeout(r, 75_000));
++
++const db2 = new sqlite3.DatabaseSync(FIN);
++const fin = db2.prepare("SELECT * FROM order_finance WHERE order_id=?").get(orderId);
++console.log("[order_finance]", JSON.stringify(fin));
++const legs = db2.prepare("SELECT id, tx_type, account, direction, amount_cents, counter_account, memo, balanced_tx FROM ledger_entries WHERE order_ref=? ORDER BY id").all(String(orderId));
++for (const l of legs) console.log("[ledger]", JSON.stringify(l));
++const sellerBal = db2.prepare("SELECT * FROM seller_balances WHERE username=?").get(seller);
++console.log("[seller_balance]", JSON.stringify(sellerBal));
++db2.close();
+diff --git a/ops/readiness/journey.mjs b/ops/readiness/journey.mjs
+index 4a1ffbd..96efedd 100644
+--- a/ops/readiness/journey.mjs
++++ b/ops/readiness/journey.mjs
+@@ -238,7 +238,10 @@ async function main() {
+     seller_username: rows[0]?.seller_username,
+   });
+   if (rows.length !== 1) throw new Error(`expected exactly 1 order, got ${rows.length}`);
+-  if (winnerIs !== buyer2.username) throw new Error(`expected buyer2 to win, got ${winnerIs}`);
++  // The bid design's own winner: buyer2 leads after the concurrent round
++  // (max 90 > 60), then buyer1's anti-snipe late bid (max 95) legitimately
++  // takes the lead — the winner is BUYER1 at min(95, 90 + increment).
++  if (winnerIs !== buyer1.username) throw new Error(`expected buyer1 (late high bid) to win, got ${winnerIs}`);
+   const order = rows[0];
+ 
+   // ── 9. adversarial: buyer1 attempts to initiate payment on buyer2's order
+diff --git a/ops/readiness/socktest.mjs b/ops/readiness/socktest.mjs
+new file mode 100644
+index 0000000..eec84b5
+--- /dev/null
++++ b/ops/readiness/socktest.mjs
+@@ -0,0 +1,6 @@
++import { io } from "socket.io-client";
++const url = process.argv[2];
++const s = io(url, { auth: {}, transports: ["websocket", "polling"], timeout: 6000 });
++s.on("connect", () => { console.log("CONNECTED", url); process.exit(0); });
++s.on("connect_error", (e) => { console.log("CONNECT_ERROR", url, String(e)); process.exit(1); });
++setTimeout(() => { console.log("TIMEOUT", url); process.exit(2); }, 7000);
+diff --git a/ops/readiness/stack-restart.sh b/ops/readiness/stack-restart.sh
+new file mode 100755
+index 0000000..b175fe4
+--- /dev/null
++++ b/ops/readiness/stack-restart.sh
+@@ -0,0 +1,47 @@
++#!/usr/bin/env bash
++# TENGASELL-BACKEND-READINESS-01 Gate 1 — full isolated-stack restart (durability
++# proof). Kills EVERY service by port (never by process-name pattern — this
++# sandbox hosts unrelated services), restarts in dependency order, prints a
++# health table. Data must survive in the disposable stores.
++set -uo pipefail
++STACK=/home/z/tgs-integ
++REPO=/home/z/tengasell
++LOGS=$STACK/logs
++
++kill_port() { local pid; pid=$(lsof -nP -iTCP:$1 -sTCP:LISTEN -t 2>/dev/null); [ -n "$pid" ] && kill "$pid" 2>/dev/null && echo "  stopped :$1 (pid $pid)"; }
++
++echo "== stop (all ports) =="
++for p in 4340 4330 3002 3004 3005 3006 3007 3008 4310; do kill_port $p; done
++sleep 3
++
++echo "== start (dependency order) =="
++set -a; . $STACK/staging/stack.env; set +a
++
++setsid nohup "$STACK/tools/tb/trail" --depot "$STACK/staging/traildepot" run --address 127.0.0.1:4310 >"$LOGS/trailbase-restart.log" 2>&1 < /dev/null &
++for i in $(seq 1 60); do curl -fsS -o /dev/null "http://127.0.0.1:4310/api/records/v1/categories?limit=1" 2>/dev/null && break; sleep 1; done
+echo "  trailbase :4310 up"
++
++for svc in trade-engine finance-service comms-service trust-service govern-service gis-service; do
++  ( cd "$REPO/mini-services/$svc" && setsid nohup bun index.ts > "$LOGS/$svc-restart.log" 2>&1 < /dev/null & )
++done
++sleep 4
++
++( cd "$REPO" && HOSTNAME=127.0.0.1 PORT=4330 NODE_ENV=production setsid nohup node .next/standalone/server.js > "$LOGS/next-restart.log" 2>&1 < /dev/null & )
++sleep 5
++GATEWAY_PORT_MAP="3001=4310,3002=3002" GATEWAY_ALLOW_PORTS="3001,3002" GATEWAY_HOST=127.0.0.1 \
++  setsid nohup node "$REPO/scripts/gateway.mjs" --port 4340 --app 4330 --host 127.0.0.1 > "$LOGS/gateway-restart.log" 2>&1 < /dev/null &
++sleep 3
++
++echo "== health table =="
++printf '  %-12s %-6s %s\n' service port status
++probe() { printf '  %-12s %-6s %s\n' "$1" "$2" "$(curl -s --max-time 4 -o /dev/null -w '%{http_code}' "$3" 2>/dev/null)"; }
++probe trailbase 4310 "http://127.0.0.1:4310/api/records/v1/categories?limit=1"
++probe engine 3002 "http://127.0.0.1:3002/"
++probe finance 3006 "http://127.0.0.1:3006/health"
++probe comms 3005 "http://127.0.0.1:3005/health"
++probe trust 3007 "http://127.0.0.1:3007/health"
++probe govern 3008 "http://127.0.0.1:3008/health"
++probe gis 3004 "http://127.0.0.1:3004/health"
++probe next-bff 4330 "http://127.0.0.1:4330/api/public/status"
++probe gateway 4340 "http://127.0.0.1:4340/"
++echo "== restart complete =="
+diff --git a/scripts/gateway-rules.mjs b/scripts/gateway-rules.mjs
+index afa863a..7fb7587 100644
+--- a/scripts/gateway-rules.mjs
++++ b/scripts/gateway-rules.mjs
+@@ -60,7 +60,12 @@ export function normalizeEdgePath(rawPath) {
+     if (seg === "" || seg === ".") continue; // collapse // and strip .
+     out.push(seg);
+   }
+-  const path = `/${out.join("/")}`;
++  // Preserve a trailing slash — socket.io mounts on "/socket.io/" and a
++  // collapsed "/socket.io" 404s upstream (regression caught by the isolated
++  // journey: the WS/polling handshake died at the edge).
++  if (out.length === 0) return { path: "/" };
++  const joined = out.join("/");
++  const path = decoded.endsWith("/") ? `/${joined}/` : `/${joined}`;
+   return { path };
+ }
+ 
+diff --git a/scripts/gateway-rules.test.mjs b/scripts/gateway-rules.test.mjs
+index 8151517..da1d120 100644
+--- a/scripts/gateway-rules.test.mjs
++++ b/scripts/gateway-rules.test.mjs
+@@ -156,3 +156,17 @@ test("encoded variants cannot smuggle traversal or internal paths", () => {
+   assert.match(encoded.reason, /not proxied/);
+   assert.equal(encoded.path, "/internal/auth/revoke");
+ });
++
++// §4A journey regression: a trailing slash must survive normalization —
++// socket.io mounts on "/socket.io/" and a collapsed path 404s upstream.
++test("socket.io path keeps its trailing slash through the transform", () => {
++  const rules = createRules({
++    GATEWAY_ALLOW_PORTS: "3001,3002",
++    GATEWAY_PORT_MAP: "3001=4310,3002=3002",
++    GATEWAY_APP_PORT: "4330",
++  });
++  const t = rules.resolveTarget("/socket.io/?XTransformPort=3002&EIO=4&transport=polling&t=abc");
++  assert.equal(t.blocked, undefined);
++  assert.equal(t.port, 3002);
++  assert.equal(t.path, "/socket.io/?EIO=4&transport=polling&t=abc");
++});
+-- 
+2.47.3
