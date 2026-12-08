@@ -152,7 +152,7 @@ function bidIncrement(price: number): number {
   return 25;
 }
 
-// ── socket identity ──────────────────────────────────────────
+// ── socket identity ──────────────────────────────────────
 interface Identity {
   id: string; // _user uuid (base64 in JSON)
   username: string;
@@ -1021,7 +1021,7 @@ io.on("connection", (socket: Socket) => {
     }
   });
 
-  // ── Gap-8: bid retraction (eBay-style, 60-minute window) ─────
+  // ── Gap-8: bid retraction (eBay-style, 60-minute window) ─────────────
   socket.on("bid:retract", async (data: any, ack?: Ack) => {
     try {
       const user = await requireAuth();
@@ -1083,7 +1083,7 @@ io.on("connection", (socket: Socket) => {
     }
   });
 
-  // ── Gap-8: Best-Offer / haggle ──────────────
+  // ── Gap-8: Best-Offer / haggle ──────────────────────────
   socket.on("offer:submit", async (data: any, ack?: Ack) => {
     try {
       const user = await requireAuth();
@@ -1251,7 +1251,7 @@ io.on("connection", (socket: Socket) => {
           "Your offer was declined",
           `${auction.title}: the seller declined US$${offer.amount}.`,
           `#/item/${auction.id}`,
-        });
+        );
         commsEvent({
           userId: offer.buyer_username,
           eventKey: "offer.responded",
@@ -1368,7 +1368,7 @@ io.on("connection", (socket: Socket) => {
     }
   });
 
-  // ── Gap-8: featured listing (sell wizard, US$2 + VAT fee) ────
+  // ── Gap-8: featured listing (sell wizard, US$2 + VAT fee) ────────────
   socket.on("listing:feature", async (data: any, ack?: Ack) => {
     try {
       const user = await requireAuth();
