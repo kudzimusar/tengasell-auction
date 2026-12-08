@@ -1,12 +1,14 @@
-// scripts/gateway-rules.mjs — the authorization boundary for the public gateway.
+// gateway-rules.mjs — the authorization boundary for the public gateway.
 //
-// The gateway is the only surface a browser reaches, so it decides two things
+// The gateway is the only surface a browser reaches, so it decides three things
 // that must never be left to the caller:
 //
 //   1. WHICH internal port a request may reach (via ?XTransformPort=).
 //   2. WHICH headers may survive into the service.
+//   3. WHICH path shapes may be proxied at all — traversal is refused and
+//      service-internal path prefixes never reach an upstream.
 //
-// Both defaults are fail-closed. The application still works because the ports
+// All defaults are fail-closed. The application still works because the ports
 // the client legitimately uses (records/API, trade engine, GIS) stay open, while
 // the services that trust internal assertions — finance, trust, govern — are
 // refused unless an operator opts in explicitly.
@@ -33,6 +35,15 @@ export const INTERNAL_HEADERS = new Set([
   "x-tgs-service",
 ]);
 
+/**
+ * Path prefixes that are never proxied to a transform target, whatever the
+ * port. `/internal` is the service-to-service surface (finance /internal/*,
+ * trade-engine /relay/* semantics) and `/admin` is the operator surface both
+ * finance and the engine mount behind `x-tgs-admin`; neither may arrive from
+ * a public edge even when an operator has deliberately exposed the port.
+ */
+const INTERNAL_PATH_PREFIXES = ["/internal", "/admin"];
+
 const numSet = (raw) => {
   if (!raw) return null;
   const out = new Set();
@@ -54,6 +65,45 @@ const pairMap = (raw) => {
 };
 
 /**
+ * Percent-decode and normalize a path for proxying: collapse duplicate
+ * separators, strip '.' segments, refuse '..' traversal, refuse internal
+ * path prefixes, and keep the shape the upstream mounted (trailing slash).
+ * @param {string} rawPath
+ * @returns {{path: string, blocked?: boolean, reason?: string}}
+ */
+export function normalizeEdgePath(rawPath) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    // Malformed percent-encoding never reaches an upstream verbatim.
+    return { path: rawPath, blocked: true, reason: "malformed path encoding is not proxied" };
+  }
+  const out = [];
+  let traversal = false;
+  for (const seg of decoded.split("/")) {
+    if (seg === "" || seg === ".") continue; // collapse // and strip .
+    if (seg === "..") {
+      traversal = true; // recorded, never emitted to the upstream path
+      continue;
+    }
+    out.push(seg);
+  }
+  if (out.length === 0) return { path: "/" };
+  const joined = out.join("/");
+  const path = decoded.endsWith("/") ? `/${joined}/` : `/${joined}`;
+  if (traversal) {
+    return { path, blocked: true, reason: "path traversal is not proxied" };
+  }
+  for (const prefix of INTERNAL_PATH_PREFIXES) {
+    if (path === prefix || path.startsWith(`${prefix}/`)) {
+      return { path, blocked: true, reason: `path ${prefix} is internal and not proxied` };
+    }
+  }
+  return { path };
+}
+
+/**
  * Build the rule set once from the environment.
  * @param {Record<string, string|undefined>} env
  */
@@ -69,14 +119,27 @@ export function createRules(env = process.env) {
    * @returns {{port:number,path:string,blocked?:boolean,reason?:string}}
    */
   function resolveTarget(rawUrl) {
-    const url = new URL(rawUrl, "http://placeholder");
+    // A request line like "GET //x" makes the WHATWG parser eat the first
+    // segment as an AUTHORITY ("//internal/x" → host "internal", path "/x"),
+    // which would shift internal prefixes out of the path check. Server
+    // request paths are always root-relative: collapse the leading run of
+    // slashes to exactly one before parsing.
+    const rootRelative = String(rawUrl).replace(/^\/+/, "/");
+    const url = new URL(rootRelative, "http://placeholder");
     const transform = url.searchParams.get("XTransformPort");
-    if (!transform) return { port: appPort, path: rawUrl };
+    if (!transform) return { port: appPort, path: rootRelative };
 
     url.searchParams.delete("XTransformPort");
     const qs = url.searchParams.toString();
     const requested = Number(transform);
-    const path = url.pathname + (qs ? `?${qs}` : "");
+
+    // Path shape first: a traversal or an internal path is refused before
+    // any port decision, so no port exposure can ever smuggle it through.
+    const norm = normalizeEdgePath(url.pathname);
+    if (norm.blocked) {
+      return { port: requested, path: norm.path, blocked: true, reason: norm.reason };
+    }
+    const path = norm.path + (qs ? `?${qs}` : "");
 
     if (!Number.isFinite(requested)) {
       return { port: 0, path, blocked: true, reason: "invalid XTransformPort" };
@@ -113,5 +176,14 @@ export function createRules(env = process.env) {
     return out;
   }
 
-  return { resolveTarget, sanitizeHeaders, allow, allowInternal, trustClientHeaders, portMap, appPort };
+  return {
+    resolveTarget,
+    sanitizeHeaders,
+    normalizeEdgePath,
+    allow,
+    allowInternal,
+    trustClientHeaders,
+    portMap,
+    appPort,
+  };
 }

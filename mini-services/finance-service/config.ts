@@ -25,11 +25,22 @@ export const INTERNAL_TOKEN = process.env.TGS_INTERNAL_TOKEN ?? "tengasell-inter
 // editable at runtime; units: fee_pct/vat_pct are fractions, fee_cap /
 // featured_fee / payout_min / dual_approval_threshold are USD, escrow_days
 // is days, currency is the display/reporting currency.
+//
+// READINESS-01 commercial policy (versioned — see money.ts
+// `commercial_policy_versions`):
+//   · fee_pct 0.05 — PROVISIONAL 5% commission on the WINNING BID only
+//     (never on shipping; shipping is the buyer's courier liability and
+//     passes through to the seller without commission).
+//   · vat_pct 0 — EXPLICIT SYNTHETIC 0% TAX PLACEHOLDER: no tax authority
+//     has been certified for TengaSell, so the placeholder books no VAT.
+//     Setting it to a real rate is an owner decision that will be recorded
+//     as a NEW policy version — historical versions are preserved, never
+//     mutated.
 export const DEFAULT_CONFIG = {
-  fee_pct: 0.08,
+  fee_pct: 0.05,
   fee_cap: 50,
   featured_fee: 2,
-  vat_pct: 0.15,
+  vat_pct: 0,
   payout_min: 10,
   dual_approval_threshold: 100,
   escrow_days: 7,

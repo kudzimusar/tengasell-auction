@@ -64,9 +64,26 @@ CREATE TABLE IF NOT EXISTS order_finance(
   dispute_window_ends TEXT,
   released_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
-  updated_at TEXT
+  updated_at TEXT,
+  policy_version INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_order_finance_seller ON order_finance(seller, order_id DESC);
+
+-- READINESS-01: versioned commercial policy. Every row is an immutable
+-- snapshot of the FULL MoneyConfig in force; orders reference the version
+-- that governed their fee computation. Historical versions are preserved
+-- (rows are never mutated or deleted) — a later change in the live config
+-- appends a NEW version and stamps the predecessor's superseded_at.
+CREATE TABLE IF NOT EXISTS commercial_policy_versions(
+  version INTEGER PRIMARY KEY AUTOINCREMENT,
+  snapshot TEXT NOT NULL CHECK(json_valid(snapshot)),
+  fee_pct REAL NOT NULL,
+  vat_pct REAL NOT NULL,
+  fee_cap_usd REAL NOT NULL,
+  effective_at TEXT NOT NULL,
+  superseded_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 
 CREATE TABLE IF NOT EXISTS seller_balances(
   username TEXT PRIMARY KEY,
@@ -193,6 +210,21 @@ CREATE TABLE IF NOT EXISTS events_log(
 `;
 
 db.exec(DDL);
+
+// ── Idempotent column migration for stores created before READINESS-01 ────
+// CREATE TABLE IF NOT EXISTS cannot extend an existing table, so add the
+// order_finance.policy_version column by hand when missing. The live config
+// table is NEVER rewritten here: an existing store keeps its historical
+// policy values; the versioned snapshot records them as-is (historical
+// preservation) while a fresh store seeds the READINESS-01 defaults.
+{
+  const cols = db
+    .prepare("SELECT name FROM pragma_table_info('order_finance')")
+    .all() as unknown as { name: string }[];
+  if (!cols.some((c) => c.name === "policy_version")) {
+    db.exec("ALTER TABLE order_finance ADD COLUMN policy_version INTEGER");
+  }
+}
 
 // ── Seed default config (idempotent — only missing keys are inserted) ─────
 {

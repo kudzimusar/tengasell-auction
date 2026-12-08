@@ -100,3 +100,67 @@ test("trust-client-headers escape hatch restores pass-through", () => {
   const out = r.sanitizeHeaders({ "x-tgs-admin": "1" });
   assert.equal(out["x-tgs-admin"], "1");
 });
+
+// ── Internal path restrictions (READINESS-01 SEC-01 property convergence) ──
+// The port allowlist decides WHICH service a caller may reach; these tests
+// pin the third axis: no path shape a service trusts (internal/admin) and
+// no traversal may survive the transform, whatever the port allows.
+
+test("traversal segments are refused, not resolved", () => {
+  const r = rules({ GATEWAY_ALLOW_PORTS: "3001,3002" });
+  const out = r.resolveTarget("/api/..%2F..%2Fsecret?XTransformPort=3001");
+  assert.equal(out.blocked, true);
+  assert.match(out.reason, /not proxied/);
+});
+
+test("internal path shapes are refused even on an allowed port", () => {
+  const r = rules({ GATEWAY_ALLOW_PORTS: "3001,3002" });
+  const internal = r.resolveTarget("/internal/refund?XTransformPort=3002");
+  assert.equal(internal.blocked, true);
+  assert.match(internal.reason, /internal.*not proxied/);
+  const admin = r.resolveTarget("/admin/ledger?XTransformPort=3001");
+  assert.equal(admin.blocked, true);
+  assert.match(admin.reason, /internal.*not proxied/);
+});
+
+test("double separators collapse but do not unlock internal shapes", () => {
+  const r = rules({ GATEWAY_ALLOW_PORTS: "3001,3002" });
+  const ok = r.resolveTarget("//api//records//v1//categories?XTransformPort=3001");
+  assert.equal(ok.blocked, undefined);
+  assert.equal(ok.path, "/api/records/v1/categories");
+  const smug = r.resolveTarget("///internal///refund?XTransformPort=3001");
+  assert.equal(smug.blocked, true);
+  assert.equal(smug.path, "/internal/refund");
+});
+
+test("malformed percent-encoding fails closed", () => {
+  const r = rules({ GATEWAY_ALLOW_PORTS: "3001,3002" });
+  const out = r.resolveTarget("/%zz%internal?XTransformPort=3001");
+  assert.equal(out.blocked, true);
+  assert.match(out.reason, /not proxied/);
+});
+
+test("encoded variants cannot smuggle traversal or internal paths", () => {
+  const rules = createRules({
+    GATEWAY_ALLOW_PORTS: "3001,3002",
+    GATEWAY_PORT_MAP: "3001=4310,3002=3002",
+    GATEWAY_APP_PORT: "4330",
+  });
+  const encoded = rules.resolveTarget("/%2F%2Finternal%2Fauth%2Frevoke?XTransformPort=3001");
+  assert.match(encoded.reason, /not proxied/);
+  assert.equal(encoded.path, "/internal/auth/revoke");
+});
+
+// §4A journey regression: a trailing slash must survive normalization —
+// socket.io mounts on "/socket.io/" and a collapsed path 404s upstream.
+test("socket.io path keeps its trailing slash through the transform", () => {
+  const rules = createRules({
+    GATEWAY_ALLOW_PORTS: "3001,3002",
+    GATEWAY_PORT_MAP: "3001=4310,3002=3002",
+    GATEWAY_APP_PORT: "4330",
+  });
+  const t = rules.resolveTarget("/socket.io/?XTransformPort=3002&EIO=4&transport=polling&t=abc");
+  assert.equal(t.blocked, undefined);
+  assert.equal(t.port, 3002);
+  assert.equal(t.path, "/socket.io/?EIO=4&transport=polling&t=abc");
+});
