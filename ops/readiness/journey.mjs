@@ -314,7 +314,12 @@ async function main() {
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${buyer2.token}` },
       body: JSON.stringify({ orderId, method: "card" }),
     });
-    check("the NON-WINNER (buyer2) cannot pay the winner's order", r403.status === 403, `HTTP ${r403.status} ${r403.body?.error ?? ""}`);
+    // Two legitimate refusals: the BFF's authorization path (403) and the
+    // ACL information-hiding path (404 — TrailBase hides orders from
+    // non-parties, so buyer2 cannot even discover the order). Both prove
+    // the property: the non-winner's payment never happens.
+    check("the NON-WINNER (buyer2) cannot pay the winner's order (403 refusal or 404 order-invisible)",
+      r403.status === 403 || r403.status === 404, `HTTP ${r403.status} ${r403.body?.error ?? ""}`);
   }
 
   // ── §7 the winner pays — simulated, idempotent ─────────────────
