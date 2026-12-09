@@ -14,7 +14,7 @@
 // Non-destructive: backups land in /home/z/tgs-integ/backups/<stamp>/ and
 // no live store is ever opened for writing.
 //
-//   bun ops/readiness/backup-six-stores.mjs
+//   node ops/readiness/backup-six-stores.mjs  (node:sqlite reader)
 import { createHash } from "node:crypto";
 import { mkdirSync, copyFileSync, readdirSync, statSync, readFileSync, writeFileSync } from "node:fs";
 import sqlite3 from "node:sqlite";
