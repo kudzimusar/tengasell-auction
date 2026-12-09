@@ -1,0 +1,24 @@
+== stop (all ports) ==
+  stopped :4340 (pid 2948)
+  stopped :4330 (pid 3376)
+  stopped :3002 (pid 2885)
+  stopped :3004 (pid 2905)
+  stopped :3005 (pid 2892)
+  stopped :3006 (pid 2889)
+  stopped :3007 (pid 2895)
+  stopped :3008 (pid 2901)
+  stopped :4310 (pid 2860)
+== start (dependency order) ==
+  trailbase :4310 up
+== health table ==
+  service      port   status
+  trailbase    4310   200
+  engine       3002   200
+  finance      3006   200
+  comms        3005   200
+  trust        3007   200
+  govern       3008   200
+  gis          3004   200
+  next-bff     4330   200
+  gateway      4340   200
+== restart complete ==

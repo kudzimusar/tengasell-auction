@@ -1,0 +1,25 @@
+# deliver-release.mjs receipt — order #7 (canonical first run @ 2026-12-09T01:11Z)
+# (a later re-run of the same command returned "Order must be paid before
+# dispatch" / "must be shipped first" — the state machine's own idempotent
+# refusals on an already-delivered order; the release state below is unchanged)
+
+[ship] {"ok":true,"order":{"id":7,"auction_id":2007,"auction_title":"Readiness Journey Lot — Solar Inverter 5kVA","buyer_user":"RIjWR1StTWGzfZ6SDQ_2EA==","seller_user":"R3AfiSelRsO1M5PNqvuQ5w==","buyer_username":"readybuyer01","seller_username":"readyseller01","final_price":92,"status":"shipped","pay_by":"2026-12-11T01:09:15Z","paid_at":"2026-12-09T01:09:21Z","shipped_at":"2026-12-09T01:11:09Z","delivered_at":null,"completed_at":null,"carrier":"SwiftExpress","tracking":"TRK123456","created_at":"2026-12-09T01:09:15Z","updated_at":"2026-12-09T01:11:09Z","address":null}}
+[deliver] {"ok":true,"order":{"id":7,"auction_id":2007,"auction_title":"Readiness Journey Lot — Solar Inverter 5kVA","buyer_username":"readybuyer01","seller_username":"readyseller01","final_price":92,"status":"delivered","paid_at":"2026-12-09T01:09:21Z","shipped_at":"2026-12-09T01:11:09Z","delivered_at":"2026-12-09T01:11:09Z","carrier":"SwiftExpress","tracking":"TRK123456"}}
+[dispute-window] {"dispute_window_ends":"2026-12-16T01:11:09.000Z"}
+[fast-forward] dispute_window_ends set to past — waiting for the finance sweep
+[order_finance] {"order_id":7,"buyer":"readybuyer01","seller":"readyseller01","item_price_cents":9200,"shipping_cents":800,"escrow_cents":10000,"fee_cents":460,"vat_cents":0,"net_to_seller_cents":9540,"refunded_cents":0,"status":"released","dispute_window_ends":"2026-12-09 01:11:08","released_at":"2026-12-09T01:12:06.054Z","created_at":"2026-12-09T01:09:21.463Z","updated_at":"2026-12-09T01:12:06.054Z","policy_version":1}
+[ledger] {"id":17,"tx_type":"escrow.hold","account":"bank","direction":"debit","amount_cents":10000,"counter_account":"escrow_liability","memo":"Buyer payment for order #7 (item 9200c + shipping 800c)","balanced_tx":"ESC-7"}
+[ledger] {"id":18,"tx_type":"escrow.hold","account":"escrow_liability","direction":"credit","amount_cents":10000,"counter_account":"bank","memo":"Escrow held for order #7 — seller readyseller01","balanced_tx":"ESC-7"}
+[ledger] {"id":19,"tx_type":"escrow.release","account":"escrow_liability","direction":"debit","amount_cents":10000,"counter_account":"seller_balance:readyseller01","memo":"Escrow released for order #7","balanced_tx":"REL-7"}
+[ledger] {"id":20,"tx_type":"escrow.release","account":"seller_balance:readyseller01","direction":"credit","amount_cents":9540,"counter_account":"escrow_liability","memo":"Net proceeds for order #7 (after FVF 460c + VAT 0c)","balanced_tx":"REL-7"}
+[ledger] {"id":21,"tx_type":"escrow.release","account":"platform_revenue","direction":"credit","amount_cents":460,"counter_account":"escrow_liability","memo":"Final-value fee revenue for order #7","balanced_tx":"REL-7"}
+[seller_balance] {"username":"readyseller01","available_cents":9540,"pending_cents":18400,"withheld_cents":0,"updated_at":"2026-12-09T01:12:06.056Z"}
+
+# Observations:
+#   · §G order_total mode: escrow 10000c = item 9200c + shipping 800c
+#   · PROVISIONAL 5% commission: fee 460c on the winning bid only
+#   · synthetic 0% VAT: vat_cents 0 — REL-7 books NO vat_liability leg
+#     (zero-value legs are omitted, ledger_entries CHECK(amount_cents > 0))
+#   · release split from the GOVERNING policy v1 (policy_version 1 stamped
+#     on the order at funding time): seller 9540c + platform_revenue 460c
+#   · balanced_tx REL-7: debit 10000 == credits 9540 + 460 (+ omitted 0)

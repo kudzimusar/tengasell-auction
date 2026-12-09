@@ -1,0 +1,48 @@
+{
+  "stamp": "2026-12-09T01-12-41",
+  "stores": [
+    {
+      "name": "finance",
+      "kind": "sqlite-vacuum",
+      "path": "/home/z/tgs-integ/backups/2026-12-09T01-12-41/finance.db",
+      "bytes": 122880,
+      "sha256": "6ee610e26850ee5ef6673a7de2991e8de7e27f8f549ab17b07d7379d5a487024"
+    },
+    {
+      "name": "comms",
+      "kind": "sqlite-vacuum",
+      "path": "/home/z/tgs-integ/backups/2026-12-09T01-12-41/comms.db",
+      "bytes": 217088,
+      "sha256": "f1f64e496c1a8e34782a4e0f39721c012ffb5df40619b9edebb0f46475334d48"
+    },
+    {
+      "name": "trust",
+      "kind": "sqlite-vacuum",
+      "path": "/home/z/tgs-integ/backups/2026-12-09T01-12-41/trust.db",
+      "bytes": 110592,
+      "sha256": "2aed8176df664dc080fda1c39048e1e297d10b3c80d7c91fe120c542b5e1635f"
+    },
+    {
+      "name": "govern",
+      "kind": "sqlite-vacuum",
+      "path": "/home/z/tgs-integ/backups/2026-12-09T01-12-41/govern.db",
+      "bytes": 258048,
+      "sha256": "2c5f8644838fd2e6d4ff6a8d436ec7f9eec8e4709864722f8ae3414198d7da7d"
+    },
+    {
+      "name": "platform",
+      "kind": "sqlite-vacuum",
+      "path": "/home/z/tgs-integ/backups/2026-12-09T01-12-41/platform.db",
+      "bytes": 856064,
+      "sha256": "be89a9d3b8aba1b9699a236cf38ded41bc98973c0e34ff2bd4d6f96c0e7cf69e"
+    },
+    {
+      "name": "trailbase",
+      "kind": "file-copy",
+      "path": "/home/z/tgs-integ/backups/2026-12-09T01-12-41/traildepot",
+      "files": 24,
+      "bytes": 7703956,
+      "sha256": "ef3ef518fa432ed8f9b9ac98df326f2a38b5ce3a1e69549c6fef6a61dab9adf7"
+    }
+  ]
+}

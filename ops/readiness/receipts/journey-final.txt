@@ -1,0 +1,65 @@
+TENGASELL-BACKEND-READINESS-01 §4A — isolated journey @ 2026-12-09T00:57:40Z
+gateway http://127.0.0.1:4340 · finance /home/z/tgs-integ/staging/db/finance.db
+
+
+── §0 edge security baseline (fail-closed convergence) ───────────────
+[PASS] gateway serves the app (200 on /) — HTTP 200
+[PASS] anonymous payment initiation refused — HTTP 401
+[PASS] unlisted transform port refused — HTTP 403 port 9999 is not exposed
+[PASS] privileged finance port refused — HTTP 403
+[PASS] header spoofing does not open the privileged port — HTTP 403
+[PASS] internal path shape refused on an allowed port — HTTP 403 path /internal is internal and not proxied
+[PASS] leading-slash collapsed path cannot smuggle /admin — HTTP 403
+[PASS] allowed transform port still serves records — HTTP 200
+
+── §1 three synthetic participants ───────────────────────────────
+[PASS] all three participants authenticate — readybuyer01, readybuyer02, readyseller01
+[PASS] seller profile resolves — id R3AfiSelRsO1…
+
+── §2 seller lists the auction (start US$60, shipping US$8, short end) 
+[PASS] auction created by the seller (record API ACL honours _REQ_.user) — id 2007 · ends 2026-12-09T00:59:10Z
+
+── §3 CONCURRENT bidding — buyer1 max 60 vs buyer2 max 90 ────────────
+  bid ack: {"ok":true,"amount":60,"winning":true,"auction":{"id":2007,"user":"R3AfiSelRsO1M5PNqvuQ5w==","seller_username":"readysel …
+  bid ack: {"ok":true,"amount":60,"winning":true,"auction":{"id":2007,"user":"R3AfiSelRsO1M5PNqvuQ5w==","seller_username":"readysel …
+[PASS] concurrent round converges: buyer2 leads with the higher max (90) — current 60 · leader readybuyer02 (max 90)
+[PASS] anti-snipe extension engaged by the first in-window bid — extension_count 1 · ends 2026-12-09T01:04:10Z
+
+── §4 ANTI-SNIPE late bid — buyer1 max 95 inside the final window ────
+[PASS] late high bid accepted — {"ok":true,"amount":92,"winning":true,"auction":{"id":2007,"user":"R3AfiSelRsO1M5PNqvuQ5w==","seller_username":"readysel
+[PASS] buyer1 takes the lead at US$92 = min(95, 90 + increment) — current 92
+[PASS] anti-snipe re-extended the end time — 2026-12-09T01:04:10Z → 2026-12-09T01:09:10Z
+[PASS] single authoritative active bid (buyer1, max 95) — readybuyer01 max 95
+
+── §5 natural close — ONE authoritative winner and ONE order ─────────
+[PASS] auction closed sold (natural sweep, no manual close) — status sold
+  orders: [{"id":7,"buyer":"readybuyer01","seller":"readyseller01","price":92,"status":"pending_payment"}]
+[PASS] exactly ONE order created (exactly-once)
+[PASS] winner is buyer1 at US$92 (late high bid) — winner readybuyer01 · final_price 92
+[PASS] order is pending payment with the seller recorded — status pending_payment · seller readyseller01
+
+── §6 adversarial authorization (negative tests) ─────────────────────
+[PASS] anonymous cannot initiate payment on the order — HTTP 401
+[PASS] the NON-WINNER (buyer2) cannot pay the winner's order (403 refusal or 404 order-invisible) — HTTP 404 Order not found.
+
+── §7 winner pays — simulated Paynow approval + IDEMPOTENT replay ────
+[PASS] winner initiates payment — HTTP 200 · mode sandbox
+  reference: TS-ORDR7-1796778561403
+[PASS] approval settles the payment — HTTP 200 · {"ok":true,"status":"paid","orderId":7,"amount":100}
+[PASS] approval replay is an idempotent no-op (duplicate-settlement protection) — HTTP 200 · {"ok":true,"status":"paid","orderId":7,"amount":100}
+[PASS] order is paid (awaiting dispatch) — status paid
+
+── §8 money coherence — payment = receipt = escrow = ledger ──────────
+[PASS] exactly one payment row at the charged total — rows 1 · amount 100
+[PASS] finance escrow holds exactly the collection — escrow 10000c · item 9200c + shipping 800c
+[PASS] PROVISIONAL 5% commission computed on the WINNING BID ONLY (not on shipping) — fee 460c (5% × 9200c = 460c)
+[PASS] explicit synthetic 0% tax placeholder books zero VAT — vat 0c
+[PASS] order stamps the governing commercial policy version — policy_version 1
+[PASS] escrow transaction is balanced double-entry — legs: bank:debit:10000, escrow_liability:credit:10000
+[PASS] receipt equals the charged total — 10000c
+[PASS] whole ledger balances (FIN-009) — 0 unbalanced transactions
+
+────────────────────────────────────────────────────────────────────────
+JOURNEY PASS — 35 passed, 0 failed
+
+next: node ops/readiness/deliver-release.mjs 7 readybuyer01 readyseller01
