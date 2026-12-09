@@ -7,7 +7,8 @@
 //     a balanced_tx id whose debits sum == credits sum (see /admin/ledger
 //     ?verify=1 — the FIN-009 integrity proof).
 //   · Accounts: bank · escrow_liability · platform_revenue · vat_liability ·
-//     payout_payable · refund_expense · seller_balance:<username>.
+//     payout_payable · refund_expense · seller_balance:<username> ·
+//     shipping_liability:<orderId> (SEC-LR03 Task 3 — §4A shipping custody).
 
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
@@ -207,22 +208,51 @@ CREATE TABLE IF NOT EXISTS events_log(
   type TEXT NOT NULL,
   payload TEXT
 );
+
+-- SEC-LR03 Task 2 — DURABLE, DATABASE-ENFORCED IDEMPOTENCY. One row per
+-- completed financial state transition, claimed INSIDE the same SQLite
+-- transaction as the ledger legs and finance records it governs. The
+-- op_key PRIMARY KEY is the arbiter: a concurrent or replayed duplicate
+-- event cannot claim twice, so it can never double-fund, double-release
+-- or half-write a transaction. Keys mirror the balanced_tx keys
+-- (ESC-<orderId>, REL-<orderId>, CNL-<orderId>, RFD-<refundId>,
+-- PYE/PYP/PYU/PYR-<payoutId>, CBK-<chargebackId>, FEA-* , SHP-<orderId>).
+CREATE TABLE IF NOT EXISTS finance_ops(
+  op_key TEXT PRIMARY KEY,
+  tx_type TEXT NOT NULL,
+  order_ref TEXT,
+  payout_ref TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- SEC-LR03 Task 1 — single-use nonces for internal service authentication
+-- (mini-services/service-auth.ts). A UNIQUE violation on insert = replay.
+CREATE TABLE IF NOT EXISTS service_nonces(
+  nonce TEXT PRIMARY KEY,
+  service TEXT NOT NULL,
+  seen_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_service_nonces_seen ON service_nonces(seen_at);
 `;
 
 db.exec(DDL);
 
-// ── Idempotent column migration for stores created before READINESS-01 ────
+// ── Idempotent column migrations for stores created before SEC-LR03 ───
 // CREATE TABLE IF NOT EXISTS cannot extend an existing table, so add the
-// order_finance.policy_version column by hand when missing. The live config
-// table is NEVER rewritten here: an existing store keeps its historical
-// policy values; the versioned snapshot records them as-is (historical
-// preservation) while a fresh store seeds the READINESS-01 defaults.
+// order_finance.policy_version / shipping_held_cents columns by hand when
+// missing. The live config table is NEVER rewritten here: an existing store
+// keeps its historical policy values; the versioned snapshot records them
+// as-is (historical preservation) while a fresh store seeds the current
+// defaults.
 {
   const cols = db
     .prepare("SELECT name FROM pragma_table_info('order_finance')")
     .all() as unknown as { name: string }[];
   if (!cols.some((c) => c.name === "policy_version")) {
     db.exec("ALTER TABLE order_finance ADD COLUMN policy_version INTEGER");
+  }
+  if (!cols.some((c) => c.name === "shipping_held_cents")) {
+    db.exec("ALTER TABLE order_finance ADD COLUMN shipping_held_cents INTEGER NOT NULL DEFAULT 0");
   }
 }
 
