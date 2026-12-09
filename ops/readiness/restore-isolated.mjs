@@ -12,8 +12,10 @@
 //   · finance internal coherence: receipt = escrow, ledger balanced,
 //     policy versions preserved
 //
-//   bun ops/readiness/restore-isolated.mjs <backupStamp> <orderId>
+//   node ops/readiness/restore-isolated.mjs <backupStamp> <orderId>
+//   (node — the driver reads the stores with node:sqlite; bun does not ship it)
 import sqlite3 from "node:sqlite";
+import { spawn } from "node:child_process";
 import { readFileSync, existsSync, mkdirSync, copyFileSync, cpSync, readdirSync } from "node:fs";
 
 const STACK = "/home/z/tgs-integ";
@@ -22,7 +24,7 @@ const stamp = process.argv[2] ?? "";
 const orderId = Number(process.argv[3] ?? 0);
 const SRC = `${STACK}/backups/${stamp}`;
 if (!stamp || !existsSync(`${SRC}/BACKUP-RECEIPT.json`)) {
-  console.error("usage: bun ops/readiness/restore-isolated.mjs <backupStamp> <orderId>");
+  console.error("usage: node ops/readiness/restore-isolated.mjs <backupStamp> <orderId>");
   console.error("       <backupStamp> must exist under /home/z/tgs-integ/backups/");
   process.exit(2);
 }
@@ -70,7 +72,8 @@ for (const f of ["finance.db", "comms.db", "trust.db", "govern.db", "platform.db
 let order = null;
 {
   const TB_PORT = 4911;
-  const proc = Bun.spawn([`${STACK}/tools/tb/trail`, "--depot", `${DEST}/traildepot", "run", "--address", `127.0.0.1:${TB_PORT}`], { stdout: "ignore", stderr: "pipe" });
+  // child_process.spawn (portable): node ships node:sqlite, bun does not.
+  const proc = spawn(`${STACK}/tools/tb/trail`, ["--depot", `${DEST}/traildepot", "run", "--address", `127.0.0.1:${TB_PORT}`], { stdio: ["ignore", "ignore", "pipe"] });
   try {
     let up = false;
     for (let i = 0; i < 30 && !up; i++) {
