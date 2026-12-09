@@ -73,7 +73,7 @@ let order = null;
 {
   const TB_PORT = 4911;
   // child_process.spawn (portable): node ships node:sqlite, bun does not.
-  const proc = spawn(`${STACK}/tools/tb/trail`, ["--depot", `${DEST}/traildepot", "run", "--address", `127.0.0.1:${TB_PORT}`], { stdio: ["ignore", "ignore", "pipe"] });
+  const proc = spawn(`${STACK}/tools/tb/trail`, ["--depot", `${DEST}/traildepot`, "run", "--address", `127.0.0.1:${TB_PORT}`], { stdio: ["ignore", "ignore", "pipe"] });
   try {
     let up = false;
     for (let i = 0; i < 30 && !up; i++) {
