@@ -8,7 +8,14 @@ STACK=/home/z/tgs-integ
 REPO=/home/z/tengasell
 LOGS=$STACK/logs
 
-kill_port() { local pid; pid=$(lsof -nP -iTCP:$1 -sTCP:LISTEN -t 2>/dev/null); [ -n "$pid" ] && kill "$pid" 2>/dev/null && echo "  stopped :$1 (pid $pid)"; }
+kill_port() {
+  local pid
+  # lsof misses the Next standalone server's binding shape on this host —
+  # always cross-check with ss before declaring a port free.
+  pid=$(lsof -nP -iTCP:$1 -sTCP:LISTEN -t 2>/dev/null)
+  [ -z "$pid" ] && pid=$(ss -tlnp 2>/dev/null | grep -E "[:.]$1\b" | grep -oP 'pid=\K[0-9]+' | head -1)
+  [ -n "$pid" ] && kill "$pid" 2>/dev/null && echo "  stopped :$1 (pid $pid)"
+}
 
 echo "== stop (all ports) =="
 for p in 4340 4330 3002 3004 3005 3006 3007 3008 4310; do kill_port $p; done
