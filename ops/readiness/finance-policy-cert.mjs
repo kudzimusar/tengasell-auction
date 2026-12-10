@@ -10,8 +10,10 @@
 //   C4  orders stamp their governing version; fees differ per version
 //   C5  commission basis: 5% on the WINNING BID ONLY — shipping never
 //       commissions (shipping-liability separation)
-//   C6  zero-value ledger treatment: 0% VAT books NO vat leg; the ledger
-//       stays balanced; zero legs are omitted, never errors
+//   C6  zero-value ledger treatment + §4A custody split: 0% VAT books NO
+//       vat leg; under the default platform_hold policy the release credits
+//       the seller item − fee − VAT only and moves the shipping portion to
+//       shipping_liability:<orderId> custody (SEC-LR03 Task 3)
 //   C7  duplicate-settlement protection: fundEscrow/releaseEscrow replays
 //       are no-ops (exactly-once)
 //   C8  ledger integrity: every balanced transaction sums to zero
@@ -90,9 +92,21 @@ let orderA = 0, orderB = 0;
   const vatLegs = legsA.filter((l) => l.account === "vat_liability");
   check("C6 zero-value treatment: 0% VAT books NO vat_liability leg", vatLegs.length === 0,
     `${legsA.length} legs: ${legsA.map((l) => `${l.account}:${l.amount_cents}`).join(", ")}`);
-  check("C6 release split: escrow 10000c = seller 9540c + revenue 460c",
-    legsA.find((l) => l.account.startsWith("seller_balance"))?.amount_cents === 9540 &&
-    legsA.find((l) => l.account === "platform_revenue")?.amount_cents === 460, "");
+  // SEC-LR03 Task 3 (§4A) — the release split under the default
+  // platform_hold policy: the seller is credited item − fee − VAT ONLY;
+  // the shipping portion moves to per-order custody
+  // (shipping_liability:<orderId>, tracked on order_finance.
+  // shipping_held_cents) until the explicit versioned disbursement
+  // decision. The pre-§4A assertion (seller 9540c) credited the seller
+  // with the shipping portion — the policy conflict this remediation
+  // removed.
+  check("C6 §4A release split: escrow 10000c = seller 8740c + revenue 460c + shipping custody 800c",
+    legsA.find((l) => l.account.startsWith("seller_balance"))?.amount_cents === 8740 &&
+    legsA.find((l) => l.account === "platform_revenue")?.amount_cents === 460 &&
+    legsA.find((l) => l.account === `shipping_liability:${orderA}`)?.amount_cents === 800, "");
+  check("C6 §4A custody is tracked separately (shipping_held_cents + the custody account balance)",
+    money.orderFinanceById(orderA)?.shipping_held_cents === 800 &&
+    money.accountBalance(`shipping_liability:${orderA}`) === 800, "");
 
   // duplicate replays
   const fundAgain = money.fundEscrow({ orderId: orderA, buyer: "b1", seller: "s1", itemPriceCents: 9200, shippingCents: 800, collectedCents: 10000 });
