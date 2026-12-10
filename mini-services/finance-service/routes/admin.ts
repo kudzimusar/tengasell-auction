@@ -37,6 +37,7 @@ import {
   activePolicyVersion,
   governingShippingRecipient,
   disburseShippingToSeller,
+  fault,
   processRefund,
   refundById,
   isReasonCode,
@@ -285,6 +286,7 @@ export function registerAdminRoutes(on: AddRoute): void {
           },
         ],
       });
+      fault("payout.approve:after-ledger");
       run(
         `UPDATE payouts SET status='approved', approved_by=?, approved_at=?, approve_reason=?, sanctions_confirmed=1 WHERE id=?`,
         [actor, nowIso(), reason, row.id],
@@ -341,6 +343,7 @@ export function registerAdminRoutes(on: AddRoute): void {
           },
         ],
       });
+      fault("payout.pay:after-ledger");
       run(`UPDATE payouts SET status='paid', paid_by=?, paid_at=?, reference=? WHERE id=?`, [
         actor,
         nowIso(),
@@ -398,6 +401,7 @@ export function registerAdminRoutes(on: AddRoute): void {
             },
           ],
         });
+        fault("payout.unearmark:after-ledger");
         run(`UPDATE payouts SET status='rejected', reversal_reason=? WHERE id=?`, [reason, row.id]);
         refreshSellerBalance(row.username as string);
       });
@@ -433,6 +437,7 @@ export function registerAdminRoutes(on: AddRoute): void {
             },
           ],
         });
+        fault("payout.return:after-ledger");
         run(`UPDATE payouts SET status='reversed', reversal_reason=? WHERE id=?`, [reason, row.id]);
         refreshSellerBalance(row.username as string);
       });
@@ -643,6 +648,7 @@ export function registerAdminRoutes(on: AddRoute): void {
           });
         }
       }
+      fault("chargeback:after-ledger");
       run(
         `UPDATE chargebacks SET status='resolved', resolution=?, resolution_note=?, resolved_by=?, resolved_at=? WHERE id=?`,
         [resolution, note, actor, nowIso(), row.id],
