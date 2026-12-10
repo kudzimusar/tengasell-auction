@@ -345,7 +345,7 @@ function newClaimToken(): string {
 }
 
 function futureIso(ms: number): string {
-  return new Date(Date.now() + ms).toISOString().replace(/\...Z$/, "Z");
+  return new Date(Date.now() + ms).toISOString().replace(/\.\d+Z$/, "Z");
 }
 
 function isTerminalStatus(status: string): boolean {
@@ -691,7 +691,7 @@ export async function settlePaidOrder(
       // to protect — the next sweep or a repeat webhook can take over at
       // once instead of waiting out the full lease window.
       await tbPatch("paynow_settlement_claims", claim.claimRowId, {
-        lease_expires: new Date(Date.now() - 1000).toISOString().replace(/\...Z$/, "Z"),
+        lease_expires: new Date(Date.now() - 1000).toISOString().replace(/\.\d+Z$/, "Z"),
       }).catch(() => undefined);
       const row = await getSettlementByReference(session.reference);
       if (row && !isTerminalStatus(row.status)) {
@@ -856,7 +856,7 @@ async function ensureOrderPayAudit(
   });
 }
 
-// ── reference + redirect helpers ──────────────────────────────────
+// ── reference + redirect helpers ──────────────────────────────────────
 
 /** Merchant reference, e.g. TS-ORDR13-1760879823001 (order id + epoch ms). */
 export function makeReference(orderId: number): string {
