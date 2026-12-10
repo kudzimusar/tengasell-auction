@@ -63,6 +63,12 @@ import type { ShippingRecipient } from "./config";
 //   cancel:after-ledger     after the CNL ledger legs, before the status flip
 //   refund:after-ledger     after the RFD ledger legs, before the credit note
 //   refund:after-credit-note after the credit note, before the refund status
+//   payout.approve:after-ledger    after the PYE legs, before the payout flip (admin.ts)
+//   payout.pay:after-ledger        after the PYP legs, before the payout flip (admin.ts)
+//   payout.unearmark:after-ledger  after the PYU legs, before the payout flip (admin.ts)
+//   payout.return:after-ledger     after the PYR legs, before the payout flip (admin.ts)
+//   chargeback:after-ledger        after the CBK legs, before the chargeback flip (admin.ts)
+//   disburse:after-ledger          after the SHP legs, before the custody flip
 export const FAULT_POINTS = [
   "fund:after-ledger",
   "fund:after-receipt",
@@ -71,9 +77,19 @@ export const FAULT_POINTS = [
   "cancel:after-ledger",
   "refund:after-ledger",
   "refund:after-credit-note",
+  "payout.approve:after-ledger",
+  "payout.pay:after-ledger",
+  "payout.unearmark:after-ledger",
+  "payout.return:after-ledger",
+  "chargeback:after-ledger",
+  "disburse:after-ledger",
 ] as const;
 
-function fault(point: string): void {
+/** The fault injector (SEC-LR03 Task 2) — exported so the admin-surface
+ *  transitions (routes/admin.ts) share the same injection discipline:
+ *  every financial mutation in this service can be crashed at every
+ *  write-boundary and must prove zero-durable-writes rollback. */
+export function fault(point: string): void {
   const active = process.env.FINANCE_FAULT ?? "";
   if (!active) return;
   if (active === point) {
@@ -85,7 +101,7 @@ function fault(point: string): void {
   }
 }
 
-// ── Config ─────────────────────────────────────────────────────
+// ── Config ─────────────────────────────────────────────────────────────
 
 export interface MoneyConfig {
   fee_pct: number;
@@ -123,7 +139,7 @@ export function setConfigKey(key: string, value: number | string): void {
   );
 }
 
-// ── Durable, database-enforced idempotency (SEC-LR03 Task 2) ────────────
+// ── Durable, database-enforced idempotency (SEC-LR03 Task 2) ─────────────────────────────
 
 /**
  * Claim one financial state transition. MUST be called inside the same
@@ -145,7 +161,7 @@ export function claimOp(opKey: string, txType: string, orderRef?: string | null,
   }
 }
 
-// ── Versioned commercial policy (READINESS-01) ─────────────────────
+// ── Versioned commercial policy (READINESS-01) ─────────────────────────────────
 
 export interface PolicyVersionRow {
   version: number;
@@ -246,7 +262,7 @@ export function governingShippingRecipient(row: { policy_version: number | null 
   return "seller";
 }
 
-// ── Fee engine (COM-013/COM-014) ───────────────────────────────
+// ── Fee engine (COM-013/COM-014) ─────────────────────────────────────────
 
 export function sellerAccount(username: string): string {
   return `seller_balance:${username.toLowerCase()}`;
@@ -279,7 +295,7 @@ function toCents(usd: number): number {
   return Math.round(usd * 100);
 }
 
-// ── Double-entry ledger writer ─────────────────────────────────
+// ── Double-entry ledger writer ───────────────────────────────────────────
 
 export interface LedgerLeg {
   account: string;
@@ -357,7 +373,7 @@ export function postTransaction(tx: LedgerTx): void {
   });
 }
 
-// ── Account balances (derived from the ledger) ─────────────────────
+// ── Account balances (derived from the ledger) ───────────────────────────
 
 /** Net signed balance (credits − debits) of one account, in cents. */
 export function accountBalance(account: string): number {
@@ -411,7 +427,7 @@ function refreshAllSellerBalances(): void {
   for (const r of rows) refreshSellerBalance(r.username);
 }
 
-// ── Escrow lifecycle ───────────────────────────────────────────
+// ── Escrow lifecycle ───────────────────────────────────────────────────────
 
 export interface OrderFinanceRow {
   order_id: number;
@@ -762,7 +778,7 @@ export function cancelEscrow(orderId: number, actor = "system:engine", reason?: 
   });
 }
 
-// ── Refunds (COM-010/COM-011/FIN-005/FIN-011) ──────────────────────
+// ── Refunds (COM-010/COM-011/FIN-005/FIN-011) ────────────────────────────
 
 export interface RefundRow {
   id: number;
@@ -974,7 +990,7 @@ export function processRefund(refund: RefundRow, approvedBy: string): void {
   });
 }
 
-// ── Featured listing fee (COM-013: featured US$2 + VAT) ────────────
+// ── Featured listing fee (COM-013: featured US$2 + VAT) ────────────────
 
 /** SEC-LR03 Task 2: atomic claim + legs + balance refresh. */
 export function chargeFeaturedFee(username: string, auctionRef: string, balancedTx: string): boolean {
@@ -1017,7 +1033,7 @@ export function chargeFeaturedFee(username: string, auctionRef: string, balanced
   });
 }
 
-// ── §4A shipping disbursement (SEC-LR03 Task 3) ────────────────────
+// ── §4A shipping disbursement (SEC-LR03 Task 3) ────────────────────────
 
 /**
  * Disburse the separately-tracked shipping held for one order to the
@@ -1086,6 +1102,7 @@ export function disburseShippingToSeller(orderId: number, actor: string): { disb
         },
       ],
     });
+    fault("disburse:after-ledger");
     run(
       `UPDATE order_finance SET shipping_held_cents = 0, net_to_seller_cents = net_to_seller_cents + ?, updated_at = ? WHERE order_id = ?`,
       [amount, nowIso(), orderId],
@@ -1095,7 +1112,7 @@ export function disburseShippingToSeller(orderId: number, actor: string): { disb
   });
 }
 
-// ── Integrity verifier (FIN-009) ───────────────────────────────
+// ── Integrity verifier (FIN-009) ───────────────────────────────────────
 
 export function verifyLedger(): { ok: boolean; transactions: number; failures: { balancedTx: string; delta: number }[] } {
   const rows = all<{ balanced_tx: string; delta: number }>(
@@ -1109,7 +1126,7 @@ export function verifyLedger(): { ok: boolean; transactions: number; failures: {
   return { ok: failures.length === 0, transactions: rows.length, failures };
 }
 
-// ── Stats (EXE-002/FIN-019) ──────────────────────────────────────
+// ── Stats (EXE-002/FIN-019) ──────────────────────────────────────────
 
 export function financeStats(): Record<string, unknown> {
   const cfg = getConfig();
