@@ -1,22 +1,42 @@
 // Admin endpoints — the finance console backend (MSCS 12-b §B).
 // All require x-tgs-admin: 1 (the Next BFF verifies the TrailBase admin
-// claim). Covers: config, ledger (+verify), balances, payouts (dual
-// approval + sanctions confirm), refunds (+chargebacks), invoices,
-// reconciliation (+bank lines), tax packs, stats and the demo seeder.
+// claim) inside the verified BFF service-identity channel (SEC-LR03 Task 1
+// — index.ts admits only the "bff" service on /admin/*). Covers: config,
+// ledger (+verify), balances, payouts (dual approval + sanctions confirm),
+// refunds (+chargebacks), invoices, reconciliation (+bank lines), tax packs,
+// stats, the demo seeder and the §4A shipping-custody surface.
+//
+// SEC-LR03 Task 2 — FINANCIAL ATOMICITY: every admin money mutation below
+// (payout approve/pay/reverse, refund creation + auto-processing, chargeback
+// resolution) claims its op key in finance_ops INSIDE one SQLite transaction
+// with its ledger legs and status flips — a crash or a concurrent duplicate
+// can never leave a half-written payout/refund/chargeback (see money.ts).
+//
+// SEC-LR03 Task 3 — §4A SHIPPING CUSTODY: the shipping portion of released
+// escrow is held per-order (shipping_liability:<orderId>) under the default
+// platform_hold policy and moves to a party ONLY through the explicit,
+// version-gated POST /admin/shipping/:orderId/disburse route
+// (ops/readiness/SHIPPING-POLICY.md is the governing document).
 
 import { HttpError, bodyArr, bodyOptStr, bodyStr, type AddRoute, type Ctx, type RouteHandler } from "../http";
-import { all, get, insert, run, scalar } from "../db";
-import { ALLOWED_CONFIG_KEYS } from "../config";
+import { all, get, insert, run, scalar, inTransaction } from "../db";
+import { ALLOWED_CONFIG_KEYS, SHIPPING_RECIPIENTS, type ShippingRecipient } from "../config";
 import { nowIso, toIsoOut, centsToUsd, parseAmountCents, monthRange, escapeCsv, safeJsonParse } from "../util";
 import {
   getConfig,
   setConfigKey,
   accountBalance,
   sellerAccount,
+  shippingAccount,
   orderFinanceById,
   orderFinanceOut,
   postTransaction,
   txExists,
+  claimOp,
+  ensurePolicyVersion,
+  activePolicyVersion,
+  governingShippingRecipient,
+  disburseShippingToSeller,
   processRefund,
   refundById,
   isReasonCode,
@@ -24,6 +44,8 @@ import {
   financeStats,
   refreshSellerBalance,
   nextDocNumber,
+  type LedgerLeg,
+  type OrderFinanceRow,
 } from "../money";
 import { payoutOut, invoiceOut } from "./me";
 import { tbListOrders, tbListPayments, tbGetAuction, tbResetToken } from "../trailbase";
@@ -106,6 +128,24 @@ export function registerAdminRoutes(on: AddRoute): void {
         }
         continue;
       }
+      if (key === "shipping_recipient") {
+        // SEC-LR03 Task 3 (§4A) — the shipping-recipient policy is a
+        // validated enum, not a number: platform_hold (per-order custody)
+        // | seller (release-time credit). The change is stamped as a NEW
+        // immutable policy version below (never silent, never repricing
+        // already-funded orders — their governing version is fixed).
+        const val = typeof v === "string" ? v.trim().toLowerCase() : "";
+        if (!SHIPPING_RECIPIENTS.includes(val as ShippingRecipient)) {
+          throw new HttpError(
+            400,
+            `shipping_recipient must be one of: ${SHIPPING_RECIPIENTS.join(", ")}`,
+            "bad_field",
+          );
+        }
+        setConfigKey(key, val);
+        applied[key] = val;
+        continue;
+      }
       const n = typeof v === "number" ? v : Number(v);
       if (!Number.isFinite(n) || n < 0 || n > 1_000_000) {
         throw new HttpError(400, `${key} must be a number ≥ 0`, "bad_field");
@@ -113,7 +153,15 @@ export function registerAdminRoutes(on: AddRoute): void {
       setConfigKey(key, n);
       applied[key] = n;
     }
-    return { ok: true, applied, config: getConfig() };
+    // READINESS-01 + §4A: any applied change is recorded as an immutable
+    // policy version IMMEDIATELY (idempotent when the live config still
+    // equals the active snapshot — nothing is appended). For the §4A
+    // shipping_recipient decision this is what makes the owner's
+    // determination durable and the disbursement gate meaningful: the
+    // POST /admin/shipping/:orderId/disburse route checks the ACTIVE
+    // version, so an unrecorded live-config drift could never move money.
+    const policyVersion = Object.keys(applied).length > 0 ? ensurePolicyVersion().version : null;
+    return { ok: true, applied, config: getConfig(), policyVersion };
   }));
 
   // ── ledger (+ FIN-009 integrity verify) ──────────────────────────
@@ -204,33 +252,45 @@ export function registerAdminRoutes(on: AddRoute): void {
     const amount = row.amount_cents as number;
     const cfg = getConfig();
     const dual = amount > Math.round(cfg.dual_approval_threshold * 100);
-    postTransaction({
-      balancedTx: `PYE-${row.id}`,
-      txType: "payout.earmark",
-      payoutRef: String(row.id),
-      actor: `admin:${actor}`,
-      legs: [
-        {
-          account: sellerAccount(row.username as string),
-          direction: "debit",
-          amountCents: amount,
-          counterAccount: "payout_payable",
-          memo: `Payout #${row.id} approved by ${actor}: ${reason}`,
-        },
-        {
-          account: "payout_payable",
-          direction: "credit",
-          amountCents: amount,
-          counterAccount: sellerAccount(row.username as string),
-          memo: `Payout #${row.id} earmarked for ${row.method} → ${row.destination}`,
-        },
-      ],
+
+    // SEC-LR03 Task 2 — ONE atomic transaction: the PYE-<id> op claim, the
+    // earmark legs, the status flip and the balance refresh commit together
+    // or not at all. A crash mid-approve rolls back to status=requested with
+    // zero legs and zero claim, from where the retry completes exactly once;
+    // concurrent duplicate approvals are arbitrated by the finance_ops
+    // PRIMARY KEY (the loser is a silent no-op, never a double earmark).
+    const opKey = `PYE-${row.id}`;
+    inTransaction(() => {
+      if (!claimOp(opKey, "payout.earmark", null, String(row.id))) return; // replay — no-op
+      if (txExists(opKey)) return;
+      postTransaction({
+        balancedTx: opKey,
+        txType: "payout.earmark",
+        payoutRef: String(row.id),
+        actor: `admin:${actor}`,
+        legs: [
+          {
+            account: sellerAccount(row.username as string),
+            direction: "debit",
+            amountCents: amount,
+            counterAccount: "payout_payable",
+            memo: `Payout #${row.id} approved by ${actor}: ${reason}`,
+          },
+          {
+            account: "payout_payable",
+            direction: "credit",
+            amountCents: amount,
+            counterAccount: sellerAccount(row.username as string),
+            memo: `Payout #${row.id} earmarked for ${row.method} → ${row.destination}`,
+          },
+        ],
+      });
+      run(
+        `UPDATE payouts SET status='approved', approved_by=?, approved_at=?, approve_reason=?, sanctions_confirmed=1 WHERE id=?`,
+        [actor, nowIso(), reason, row.id],
+      );
+      refreshSellerBalance(row.username as string);
     });
-    run(
-      `UPDATE payouts SET status='approved', approved_by=?, approved_at=?, approve_reason=?, sanctions_confirmed=1 WHERE id=?`,
-      [actor, nowIso(), reason, row.id],
-    );
-    refreshSellerBalance(row.username as string);
     return { payout: payoutOut(payoutById(row.id as number)), dualApprovalRequired: dual };
   }));
 
@@ -250,35 +310,45 @@ export function registerAdminRoutes(on: AddRoute): void {
         "different_admin_required",
       );
     }
-    postTransaction({
-      balancedTx: `PYP-${row.id}`,
-      txType: "payout.pay",
-      payoutRef: String(row.id),
-      actor: `admin:${actor}`,
-      legs: [
-        {
-          account: "payout_payable",
-          direction: "debit",
-          amountCents: amount,
-          counterAccount: "bank",
-          memo: `Payout #${row.id} paid via ${row.method} (ref ${reference})`,
-        },
-        {
-          account: "bank",
-          direction: "credit",
-          amountCents: amount,
-          counterAccount: "payout_payable",
-          memo: `Payout #${row.id} to ${row.username} — ${row.destination}, ref ${reference}`,
-        },
-      ],
+
+    // SEC-LR03 Task 2 — ONE atomic transaction: the PYP-<id> op claim, the
+    // settlement legs, the status flip and the balance refresh commit
+    // together. A crash mid-pay rolls back to approved (earmarked, not
+    // paid); the retry completes exactly once.
+    const opKey = `PYP-${row.id}`;
+    inTransaction(() => {
+      if (!claimOp(opKey, "payout.pay", null, String(row.id))) return; // replay — no-op
+      if (txExists(opKey)) return;
+      postTransaction({
+        balancedTx: opKey,
+        txType: "payout.pay",
+        payoutRef: String(row.id),
+        actor: `admin:${actor}`,
+        legs: [
+          {
+            account: "payout_payable",
+            direction: "debit",
+            amountCents: amount,
+            counterAccount: "bank",
+            memo: `Payout #${row.id} paid via ${row.method} (ref ${reference})`,
+          },
+          {
+            account: "bank",
+            direction: "credit",
+            amountCents: amount,
+            counterAccount: "payout_payable",
+            memo: `Payout #${row.id} to ${row.username} — ${row.destination}, ref ${reference}`,
+          },
+        ],
+      });
+      run(`UPDATE payouts SET status='paid', paid_by=?, paid_at=?, reference=? WHERE id=?`, [
+        actor,
+        nowIso(),
+        reference,
+        row.id,
+      ]);
+      refreshSellerBalance(row.username as string);
     });
-    run(`UPDATE payouts SET status='paid', paid_by=?, paid_at=?, reference=? WHERE id=?`, [
-      actor,
-      nowIso(),
-      reference,
-      row.id,
-    ]);
-    refreshSellerBalance(row.username as string);
     return { payout: payoutOut(payoutById(row.id as number)) };
   }));
 
@@ -296,58 +366,76 @@ export function registerAdminRoutes(on: AddRoute): void {
     const amount = row.amount_cents as number;
 
     if (status === "requested") {
+      // no money has moved yet — a single status flip IS the atomic unit
       run(`UPDATE payouts SET status='rejected', reversal_reason=? WHERE id=?`, [reason, row.id]);
     } else if (status === "approved") {
-      postTransaction({
-        balancedTx: `PYU-${row.id}`,
-        txType: "payout.unearmark",
-        payoutRef: String(row.id),
-        actor: `admin:${actor}`,
-        legs: [
-          {
-            account: "payout_payable",
-            direction: "debit",
-            amountCents: amount,
-            counterAccount: sellerAccount(row.username as string),
-            memo: `Payout #${row.id} reversed before payment: ${reason}`,
-          },
-          {
-            account: sellerAccount(row.username as string),
-            direction: "credit",
-            amountCents: amount,
-            counterAccount: "payout_payable",
-            memo: `Payout #${row.id} cancelled — funds returned to balance`,
-          },
-        ],
+      // SEC-LR03 Task 2 — ONE atomic transaction for the un-earmark: the
+      // PYU-<id> claim, the reversal legs, the status flip and the balance
+      // refresh commit together or not at all.
+      const opKey = `PYU-${row.id}`;
+      inTransaction(() => {
+        if (!claimOp(opKey, "payout.unearmark", null, String(row.id))) return; // replay — no-op
+        if (txExists(opKey)) return;
+        postTransaction({
+          balancedTx: opKey,
+          txType: "payout.unearmark",
+          payoutRef: String(row.id),
+          actor: `admin:${actor}`,
+          legs: [
+            {
+              account: "payout_payable",
+              direction: "debit",
+              amountCents: amount,
+              counterAccount: sellerAccount(row.username as string),
+              memo: `Payout #${row.id} reversed before payment: ${reason}`,
+            },
+            {
+              account: sellerAccount(row.username as string),
+              direction: "credit",
+              amountCents: amount,
+              counterAccount: "payout_payable",
+              memo: `Payout #${row.id} cancelled — funds returned to balance`,
+            },
+          ],
+        });
+        run(`UPDATE payouts SET status='rejected', reversal_reason=? WHERE id=?`, [reason, row.id]);
+        refreshSellerBalance(row.username as string);
       });
-      run(`UPDATE payouts SET status='rejected', reversal_reason=? WHERE id=?`, [reason, row.id]);
-      refreshSellerBalance(row.username as string);
     } else {
       // paid → transfer failed / recalled: funds return to the seller balance
-      postTransaction({
-        balancedTx: `PYR-${row.id}`,
-        txType: "payout.return",
-        payoutRef: String(row.id),
-        actor: `admin:${actor}`,
-        legs: [
-          {
-            account: "bank",
-            direction: "debit",
-            amountCents: amount,
-            counterAccount: sellerAccount(row.username as string),
-            memo: `Payout #${row.id} transfer failed — funds recalled: ${reason}`,
-          },
-          {
-            account: sellerAccount(row.username as string),
-            direction: "credit",
-            amountCents: amount,
-            counterAccount: "bank",
-            memo: `Payout #${row.id} reversed back to seller balance`,
-          },
-        ],
+      // SEC-LR03 Task 2 — ONE atomic transaction for the return: the PYR-<id>
+      // claim, the recall legs, the status flip and the balance refresh
+      // commit together (a crash can never leave a paid-with-no-legs or
+      // legs-without-paid half-state behind).
+      const opKey = `PYR-${row.id}`;
+      inTransaction(() => {
+        if (!claimOp(opKey, "payout.return", null, String(row.id))) return; // replay — no-op
+        if (txExists(opKey)) return;
+        postTransaction({
+          balancedTx: opKey,
+          txType: "payout.return",
+          payoutRef: String(row.id),
+          actor: `admin:${actor}`,
+          legs: [
+            {
+              account: "bank",
+              direction: "debit",
+              amountCents: amount,
+              counterAccount: sellerAccount(row.username as string),
+              memo: `Payout #${row.id} transfer failed — funds recalled: ${reason}`,
+            },
+            {
+              account: sellerAccount(row.username as string),
+              direction: "credit",
+              amountCents: amount,
+              counterAccount: "bank",
+              memo: `Payout #${row.id} reversed back to seller balance`,
+            },
+          ],
+        });
+        run(`UPDATE payouts SET status='reversed', reversal_reason=? WHERE id=?`, [reason, row.id]);
+        refreshSellerBalance(row.username as string);
       });
-      run(`UPDATE payouts SET status='reversed', reversal_reason=? WHERE id=?`, [reason, row.id]);
-      refreshSellerBalance(row.username as string);
     }
     return { payout: payoutOut(payoutById(row.id as number)) };
   }));
@@ -391,13 +479,21 @@ export function registerAdminRoutes(on: AddRoute): void {
     const autoMax = Math.round(cfg.refund_auto_max * 100);
     const autoProcess = amountCents <= autoMax && !dual;
 
-    const id = insert(
-      `INSERT INTO refunds(order_id, amount_cents, kind, reason_code, reason_note, status, requested_by, dual_approval)
-       VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
-      [orderId, amountCents, kind, reasonCode, reasonNote, autoProcess ? "approved" : "pending_approval", requestedBy, dual ? 1 : 0],
-    );
-    if (autoProcess) processRefund(refundById(id), requestedBy);
-    return { refund: refundOut(get(`SELECT * FROM refunds WHERE id = ?`, [id])!), autoProcessed: autoProcess };
+    // SEC-LR03 Task 2 — the refund row and its first processing attempt are
+    // ONE transaction: a failing auto-process rolls the whole request back
+    // (fail-closed) instead of leaving an approved-but-unprocessed half-row.
+    // processRefund() itself claims RFD-<id> in finance_ops inside the same
+    // transaction (nested as a savepoint), so the claim rolls back with it.
+    const refundId = inTransaction(() => {
+      const id = insert(
+        `INSERT INTO refunds(order_id, amount_cents, kind, reason_code, reason_note, status, requested_by, dual_approval)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+        [orderId, amountCents, kind, reasonCode, reasonNote, autoProcess ? "approved" : "pending_approval", requestedBy, dual ? 1 : 0],
+      );
+      if (autoProcess) processRefund(refundById(id), requestedBy);
+      return id;
+    });
+    return { refund: refundOut(get(`SELECT * FROM refunds WHERE id = ?`, [refundId])!), autoProcessed: autoProcess };
   }));
 
   on("POST", "/admin/refunds/:id/approve", admin((ctx) => {
@@ -466,78 +562,105 @@ export function registerAdminRoutes(on: AddRoute): void {
     const actor = ctx.user ?? "admin";
     const orderId = row.order_id as number;
     const amount = row.amount_cents as number;
-    const fin = orderFinanceById(orderId);
-    if (!fin) throw new HttpError(400, "order is not in the finance system", "no_order_finance");
+    if (!orderFinanceById(orderId)) throw new HttpError(400, "order is not in the finance system", "no_order_finance");
     if (resolution !== "seller_liability" && resolution !== "platform_absorbed") {
       throw new HttpError(400, "resolution must be seller_liability or platform_absorbed", "bad_resolution");
     }
     const balancedTx = `CBK-${row.id}`;
-    if (!txExists(balancedTx)) {
-      const preRelease = fin.status === "holding" || fin.status === "partial";
-      if (resolution === "seller_liability" && !preRelease) {
-        // like a post-release refund clawback: seller share + fee/VAT reversal
-        const gross = fin.item_price_cents + fin.shipping_cents;
-        const feeReversal = Math.round((fin.fee_cents * amount) / gross);
-        const vatReversal = Math.round((fin.vat_cents * amount) / gross);
-        const sellerShare = Math.max(0, amount - feeReversal - vatReversal);
-        const available = accountBalance(sellerAccount(fin.seller));
-        const clamped = Math.min(sellerShare, available);
-        const shortfall = sellerShare - clamped;
-        const legs = [
-          { account: sellerAccount(fin.seller), direction: "debit" as const, amountCents: clamped, counterAccount: "bank", memo: `Chargeback clawback — order #${orderId}` },
-          { account: "platform_revenue", direction: "debit" as const, amountCents: feeReversal, counterAccount: "bank", memo: `Fee reversal on chargeback — order #${orderId}` },
-          { account: "vat_liability", direction: "debit" as const, amountCents: vatReversal, counterAccount: "platform_revenue", memo: `VAT reversal on chargeback — order #${orderId}` },
-        ];
-        if (shortfall > 0) {
-          legs.push({ account: "refund_expense", direction: "debit" as const, amountCents: shortfall, counterAccount: "bank", memo: `Chargeback shortfall absorbed — order #${orderId}` });
+
+    // SEC-LR03 Task 2 — ONE atomic transaction: the CBK-<id> op claim, the
+    // resolution legs, the chargeback status flip, the pre-release escrow
+    // drain and the balance refresh commit together or not at all. The old
+    // check-then-act (`if (!txExists())` outside any transaction) could
+    // double-post under a concurrent duplicate resolve; the finance_ops
+    // PRIMARY KEY now arbitrates — the loser is a silent no-op.
+    inTransaction(() => {
+      if (!claimOp(balancedTx, "chargeback.resolve", String(orderId))) return; // replay — no-op
+      if (!txExists(balancedTx)) {
+        const fresh = orderFinanceById(orderId)!; // re-read INSIDE the claim
+        const preRelease = fresh.status === "holding" || fresh.status === "partial";
+        if (resolution === "seller_liability" && !preRelease) {
+          // like a post-release refund clawback: seller share + fee/VAT
+          // reversal — and, per §4A, the custody-held shipping is drained
+          // to the provider FIRST (the seller never owned that money, so it
+          // never enters the seller-share clawback computation; mirrors
+          // processRefund's fromShipping treatment).
+          const gross = fresh.item_price_cents + fresh.shipping_cents;
+          const feeReversal = Math.round((fresh.fee_cents * amount) / gross);
+          const vatReversal = Math.round((fresh.vat_cents * amount) / gross);
+          const fromShipping = Math.min(Math.max(0, fresh.shipping_held_cents ?? 0), amount);
+          const sellerShare = Math.max(0, amount - feeReversal - vatReversal - fromShipping);
+          const available = accountBalance(sellerAccount(fresh.seller));
+          const clamped = Math.min(sellerShare, available);
+          const shortfall = sellerShare - clamped;
+          const legs: LedgerLeg[] = [];
+          if (fromShipping > 0) {
+            legs.push({ account: shippingAccount(fresh.order_id), direction: "debit" as const, amountCents: fromShipping, counterAccount: "bank", memo: `§4A-held shipping repaid to provider on chargeback — order #${orderId}` });
+          }
+          legs.push(
+            { account: sellerAccount(fresh.seller), direction: "debit" as const, amountCents: clamped, counterAccount: "bank", memo: `Chargeback clawback — order #${orderId}` },
+            { account: "platform_revenue", direction: "debit" as const, amountCents: feeReversal, counterAccount: "bank", memo: `Fee reversal on chargeback — order #${orderId}` },
+            { account: "vat_liability", direction: "debit" as const, amountCents: vatReversal, counterAccount: "platform_revenue", memo: `VAT reversal on chargeback — order #${orderId}` },
+          );
+          if (shortfall > 0) {
+            legs.push({ account: "refund_expense", direction: "debit" as const, amountCents: shortfall, counterAccount: "bank", memo: `Chargeback shortfall absorbed — order #${orderId}` });
+          }
+          legs.push({ account: "bank", direction: "credit" as const, amountCents: amount, counterAccount: sellerAccount(fresh.seller), memo: `Chargeback repaid to provider — order #${orderId}` });
+          postTransaction({ balancedTx, txType: "chargeback.resolve", orderRef: String(orderId), actor: `admin:${actor}`, legs });
+          // the §4A custody balance shrinks by the drained portion
+          if (fromShipping > 0) {
+            run(
+              `UPDATE order_finance SET shipping_held_cents = MAX(0, shipping_held_cents - ?), updated_at = ? WHERE order_id = ?`,
+              [fromShipping, nowIso(), orderId],
+            );
+          }
+        } else {
+          // platform_absorbed — or a pre-release seller-liability chargeback where
+          // the money is still in escrow: both pay the provider, either from
+          // escrow (pre-release) or from the platform's refund_expense account.
+          const escrowSource = preRelease && resolution === "seller_liability";
+          postTransaction({
+            balancedTx,
+            txType: "chargeback.resolve",
+            orderRef: String(orderId),
+            actor: `admin:${actor}`,
+            legs: [
+              {
+                account: escrowSource ? "escrow_liability" : "refund_expense",
+                direction: "debit",
+                amountCents: amount,
+                counterAccount: "bank",
+                memo: `Chargeback ${escrowSource ? "paid from escrow" : "absorbed by platform"} — order #${orderId}`,
+              },
+              {
+                account: "bank",
+                direction: "credit",
+                amountCents: amount,
+                counterAccount: escrowSource ? "escrow_liability" : "refund_expense",
+                memo: `Chargeback repaid to provider — order #${orderId}`,
+              },
+            ],
+          });
         }
-        legs.push({ account: "bank", direction: "credit" as const, amountCents: amount, counterAccount: sellerAccount(fin.seller), memo: `Chargeback repaid to provider — order #${orderId}` });
-        postTransaction({ balancedTx, txType: "chargeback.resolve", orderRef: String(orderId), actor: `admin:${actor}`, legs });
-      } else {
-        // platform_absorbed — or a pre-release seller-liability chargeback where
-        // the money is still in escrow: both pay the provider, either from
-        // escrow (pre-release) or from the platform's refund_expense account.
-        const escrowSource = preRelease && resolution === "seller_liability";
-        postTransaction({
-          balancedTx,
-          txType: "chargeback.resolve",
-          orderRef: String(orderId),
-          actor: `admin:${actor}`,
-          legs: [
-            {
-              account: escrowSource ? "escrow_liability" : "refund_expense",
-              direction: "debit",
-              amountCents: amount,
-              counterAccount: "bank",
-              memo: `Chargeback ${escrowSource ? "paid from escrow" : "absorbed by platform"} — order #${orderId}`,
-            },
-            {
-              account: "bank",
-              direction: "credit",
-              amountCents: amount,
-              counterAccount: escrowSource ? "escrow_liability" : "refund_expense",
-              memo: `Chargeback repaid to provider — order #${orderId}`,
-            },
-          ],
-        });
       }
-    }
-    run(
-      `UPDATE chargebacks SET status='resolved', resolution=?, resolution_note=?, resolved_by=?, resolved_at=? WHERE id=?`,
-      [resolution, note, actor, nowIso(), row.id],
-    );
-    if (fin.status === "holding" || fin.status === "partial") {
-      // pre-release chargeback also drains the remaining escrow to refunded
-      const remaining = Math.max(0, fin.escrow_cents - amount);
-      run(`UPDATE order_finance SET refunded_cents = refunded_cents + ?, escrow_cents = ?, status = ?, updated_at = ? WHERE order_id = ?`, [
-        amount,
-        remaining,
-        remaining === 0 ? "refunded" : "partial",
-        nowIso(),
-        orderId,
-      ]);
-    }
-    refreshSellerBalance(fin.seller);
+      run(
+        `UPDATE chargebacks SET status='resolved', resolution=?, resolution_note=?, resolved_by=?, resolved_at=? WHERE id=?`,
+        [resolution, note, actor, nowIso(), row.id],
+      );
+      const fresh = orderFinanceById(orderId)!;
+      if (fresh.status === "holding" || fresh.status === "partial") {
+        // pre-release chargeback also drains the remaining escrow to refunded
+        const remaining = Math.max(0, fresh.escrow_cents - amount);
+        run(`UPDATE order_finance SET refunded_cents = refunded_cents + ?, escrow_cents = ?, status = ?, updated_at = ? WHERE order_id = ?`, [
+          amount,
+          remaining,
+          remaining === 0 ? "refunded" : "partial",
+          nowIso(),
+          orderId,
+        ]);
+      }
+      refreshSellerBalance(fresh.seller);
+    });
     return { ok: true };
   }));
 
@@ -727,6 +850,57 @@ export function registerAdminRoutes(on: AddRoute): void {
       vatReversalsCents: vatReversals,
       vatDueCents: vatOutput - vatReversals,
       entries: out,
+    };
+  }));
+
+  // ── §4A shipping custody (SEC-LR03 Task 3) ──────────────────────
+  // Ops visibility over the shipping portions held in per-order custody
+  // (shipping_liability:<orderId>) awaiting the §4A disbursement decision —
+  // ops/readiness/SHIPPING-POLICY.md is the governing document.
+  on("GET", "/admin/shipping-held", admin(() => {
+    const rows = all(`SELECT * FROM order_finance WHERE shipping_held_cents > 0 ORDER BY order_id DESC LIMIT 500`);
+    const active = activePolicyVersion();
+    let activeRecipient: string | null = null;
+    if (active != null) {
+      try {
+        activeRecipient =
+          ((JSON.parse(active.snapshot) as Record<string, unknown>).shipping_recipient as string | undefined) ?? null;
+      } catch {
+        activeRecipient = null; // malformed snapshot — legacy treatment
+      }
+    }
+    const typedRows = rows as unknown as OrderFinanceRow[];
+    return {
+      activePolicy: active
+        ? { version: active.version, shippingRecipient: activeRecipient, effectiveAt: active.effective_at }
+        : null,
+      custodyTotalCents: typedRows.reduce((n, r) => n + (r.shipping_held_cents ?? 0), 0),
+      orders: typedRows.map((r) => {
+        const out = orderFinanceOut(r) as Record<string, unknown>;
+        out["governingShippingRecipient"] = governingShippingRecipient(r);
+        out["custodyAccount"] = shippingAccount(r.order_id);
+        return out;
+      }),
+    };
+  }));
+
+  // The §4A disbursement — moves the custody-held shipping for ONE order to
+  // the seller. Gated on the ACTIVE policy version recording
+  // shipping_recipient = "seller" (the owner's recorded determination);
+  // disburseShippingToSeller() enforces the gate, posts ONE balanced
+  // transaction SHP-<orderId> and atomically claims the op in finance_ops
+  // (replays/concurrent duplicates are refused — see SHIPPING-POLICY.md).
+  on("POST", "/admin/shipping/:orderId/disburse", admin((ctx) => {
+    const orderId = Number(ctx.params.orderId);
+    if (!Number.isInteger(orderId) || orderId <= 0) throw new HttpError(400, "bad order id", "bad_field");
+    const actor = ctx.user ?? "admin";
+    const { disbursedCents } = disburseShippingToSeller(orderId, actor);
+    return {
+      ok: true,
+      orderId,
+      disbursedCents,
+      disbursed: centsToUsd(disbursedCents),
+      finance: orderFinanceOut(orderFinanceById(orderId)!),
     };
   }));
 
