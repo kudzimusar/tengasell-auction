@@ -57,8 +57,13 @@ export async function POST(req: NextRequest) {
   const existingHandle = await db.user.findUnique({ where: { handle: username } })
   if (existingHandle) return fail("An account with this username already exists", 409, requestId)
 
-  // 1. create the authoritative TrailBase identity (username + password + email)
-  const tb = await tbRegister(username, data.password, email)
+  // 1. create the authoritative TrailBase identity (username + password —
+  //    the username is the login identifier under the depot's
+  //    REQUIRE_USERNAME policy; the email is recorded on the platform
+  //    mirror in step 2, never forwarded to the authority: a depot without
+  //    a mail transport refuses email-carrying registrations with 424 and
+  //    leaves the user un-login-able — see identity-bridge.ts tbRegister)
+  const tb = await tbRegister(username, data.password)
   if (!tb.ok) {
     if (tb.status === 400 || tb.status === 409 || tb.status === 422) {
       const dup = /exist|taken|already|unique/i.test(tb.error ?? "")

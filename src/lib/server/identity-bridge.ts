@@ -65,11 +65,22 @@ export interface TbLoginResult {
   data: Record<string, unknown>
 }
 
-/** POST /api/auth/v1/register — create the authoritative TrailBase user. */
+/** POST /api/auth/v1/register — create the authoritative TrailBase user.
+ *
+ * The authority identity is the USERNAME (depot `user_identifier:
+ * REQUIRE_USERNAME`). The email is deliberately NOT forwarded to the
+ * authority in this bridge: a depot without a mail transport (the
+ * disposable staging topology — `email {}`) answers a email-carrying
+ * registration with 424 Failed Dependency and leaves the user row
+ * UNVERIFIED — created but permanently un-login-able, which would break
+ * the register→login continuity this bridge exists to guarantee. The
+ * email is recorded (uniquely) on the platform mirror instead; a
+ * deployment that configures mail delivery can reintroduce
+ * authority-side email verification as its own verified flow.
+ */
 export async function tbRegister(
   username: string,
   password: string,
-  email?: string,
 ): Promise<{ ok: boolean; status: number; error?: string }> {
   try {
     const res = await fetch(`${TRAILBASE}/api/auth/v1/register`, {
@@ -79,7 +90,6 @@ export async function tbRegister(
         username,
         password,
         password_repeat: password,
-        ...(email ? { email } : {}),
       }),
       signal: AbortSignal.timeout(8000),
     })
