@@ -1,0 +1,14 @@
+# G6G8 regression suite @ the identity-bridge HEAD (branch integration/tengasell-backend-readiness-01-g6g8)
+
+## gateway rules (node --test scripts/gateway-rules.test.mjs)
+ℹ tests 18
+ℹ pass 18
+ℹ fail 0
+
+## finance-policy-cert (throwaway store)
+
+POLICY-CERT PASS — 15 passed, 0 failed
+
+## finance-atomicity-cert (throwaway store, 13 fault points × both failure modes)
+────────────────────────────────────────────────────────────────
+ATOMICITY-CERT PASS — 112 passed, 0 failed

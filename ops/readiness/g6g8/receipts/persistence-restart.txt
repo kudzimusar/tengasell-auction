@@ -1,0 +1,18 @@
+# persistence-cert receipt — §6.3 steps 13–14 (registration → FULL stack restart → sign-in again)
+# pre phase (fresh account, pre-restart):
+persistence-cert PRE — fresh identity uatpersist84125213 @ 2026-12-10T06:28:45.213Z
+[PASS] pre: the fresh account registers through the unified BFF route (201) — HTTP 201
+[PASS] pre: the account re-authenticates at the authority after the restart — HTTP 200
+[PASS] pre: the platform surface still accepts the identity's token (200) — HTTP 200
+[PASS] pre: the platform mirror row survived (BUYER/ACTIVE, registered email) — uatpersist84125213 BUYER/ACTIVE
+
+# full stack restart (every service, by port: 4340 4330 3002 3004 3005 3006 3007 3008 4310 — all stopped and re-booted)
+
+# post phase (SAME identity, post-restart):
+persistence-cert POST — SAME identity uatpersist84125213 after the full restart @ 2026-12-10T06:28:34.113Z
+[PASS] post: the account re-authenticates at the authority after the restart — HTTP 200
+[PASS] post: the platform surface still accepts the identity's token (200) — HTTP 200
+[PASS] post: the platform mirror row survived (BUYER/ACTIVE, registered email) — uatpersist84125213 BUYER/ACTIVE
+
+PERSISTENCE-CERT(post) PASS — 3 passed, 0 failed
+(a separate PRE-phase run for the identity uatpersist84080548 also PASSed 4/4 with its own full restart cycle)

@@ -1,0 +1,46 @@
+TENGASELL-BACKEND-READINESS-01 G6G8 — new-account certification @ 2026-12-10T05:51:48.120Z
+gateway http://127.0.0.1:4340 · new identity: uataccount81908120 <uat.81908120@owner-test.example>
+
+
+── N1 unified registration — one credential, two stores, one authority 
+[PASS] N1 registration returns 201 ok — HTTP 201 · {"ok":true,"data":{"id":"cmxh53dvg0010pn9ks42jo7ok","email":"uat.81908120@owner-test.example","handle":"uataccount81908120","username":"uataccount81908120","mir
+[PASS] N1 the stable username is the registered handle — handle uataccount81908120
+[PASS] N1 the platform mirror was created in the same request — mirrorPending false
+
+── N2 duplicate registration is refused (409) ──────────────────────
+[PASS] N2 duplicate registration refused — HTTP 409 · [object Object]
+
+── N3 TrailBase direct login with the new credential ───────────────
+[PASS] N3 the registration credential authenticates at the authority — HTTP 200
+
+── N4 BFF gated login (suspension/MFA gates) issues the session ────
+[PASS] N4 the BFF login succeeds for the new account — HTTP 200
+
+── N5 /api/auth/status with the fresh token ────────────────────────
+[PASS] N5 status reports the new identity — HTTP 200 · username uataccount81908120
+[PASS] N5 the account is not an admin claimant — admin false
+
+── N6 PLATFORM SURFACE UNLOCKED — requireUser() route with the Bearer token 
+[PASS] N6 GET /api/account answers 200 with the TrailBase token (was 401 pre-bridge) — HTTP 200 · {"ok":true,"data":{"profile":{"id":"cmxh53dvg0010pn9ks42jo7ok","email":"uat.81908120@owner-test.example","handle":"uataccount81908120","name
+[PASS] N6 the platform route sees the mirror identity (handle match) — handle observed in payload
+
+── N7 anonymous access to the platform surface is still refused ────
+[PASS] N7 anonymous GET /api/account → 401 (fail-closed unchanged) — HTTP 401
+
+── N8 the Prisma platform mirror (roles/status/hash-marker) ────────
+[PASS] N8 the mirror row exists keyed by handle = username — role BUYER · status ACTIVE
+[PASS] N8 the mirror carries the registered email — uat.81908120@owner-test.example
+[PASS] N8 the mirror role is the server-side constant BUYER — BUYER
+[PASS] N8 the mirror status is ACTIVE — ACTIVE
+[PASS] N8 the stored hash does NOT verify our password (Prisma hash is not an authority) — non-verifiable marker
+
+── N9 NextAuth credentials roundtrip (CSRF → callback → session cookie) 
+[PASS] N9a the NextAuth CSRF token was issued — csrf ok
+[PASS] N9b the credentials callback issues a session cookie (authorities agree) — HTTP 200 · session cookie issued
+[PASS] N9c the NextAuth session carries the mirror identity claims — handle uataccount81908120 · role BUYER
+
+── N10 wrong password is refused at the BFF gate ───────────────────
+[PASS] N10 wrong password → 401 — HTTP 401
+
+────────────────────────────────────────────────────────────────
+NEW-ACCOUNT-CERT PASS — 20 passed, 0 failed
