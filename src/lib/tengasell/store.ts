@@ -84,10 +84,31 @@ export function tr(locale: "en" | "ja", en: string, ja: string): string {
   return locale === "ja" ? ja : en
 }
 
+// Attach the live TrailBase session token (stored by the gated sign-in under
+// "ts_auth" — the same key remote.ts owns) so platform routes gated by
+// requireUser() accept the designated authority's Bearer token.
+function storedAuthToken(): string | null {
+  try {
+    const raw = localStorage.getItem("ts_auth")
+    if (raw) {
+      const parsed = JSON.parse(raw) as { token?: string }
+      return parsed.token ?? null
+    }
+  } catch {
+    /* anonymous */
+  }
+  return null
+}
+
 export async function api<T = unknown>(path: string, init?: RequestInit): Promise<{ ok: boolean; data?: T; error?: { message: string; code: number }; requestId?: string }> {
+  const token = storedAuthToken()
   const r = await fetch(path, {
     ...init,
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(init?.headers || {}),
+    },
     cache: "no-store",
   })
   try {
