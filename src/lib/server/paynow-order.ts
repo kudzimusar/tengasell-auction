@@ -1,10 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { tbCreate, tbGet, tbList, tbPatch, nowIso } from "./trailbase-admin";
 import { isMockMode } from "./paynow";
+import { loadSecret, signInternalRequest } from "../../../mini-services/service-auth";
 import { computeOrderMoney, resolveChargeMode } from "../../../mini-services/trade-engine/order-money";
 
 const TRAILBASE = process.env.TRAILBASE_URL ?? "http://localhost:3001";
 const FINANCE_URL = process.env.FINANCE_URL ?? "http://localhost:3006";
+const FINANCE_SECRET = loadSecret();
 
 // ── finance bridge (parity with the trade engine's order:pay) ────────
 
@@ -12,12 +14,32 @@ const FINANCE_URL = process.env.FINANCE_URL ?? "http://localhost:3006";
  * Fire-and-forget lifecycle event to the finance-service (:3006) — 2s
  * timeout, errors swallowed: settlement NEVER waits on finance (the 60s
  * finance sweep backfills escrow for paid orders regardless).
+ *
+ * G6G8 runtime finding: the LR03 finance HMAC channel requires a VERIFIED
+ * service identity on /events — the unsigned POST used before was answered
+ * 401 and escrow funding silently fell back to the 60s sweep (the journey's
+ * immediate money-coherence checks exposed it). The event is now signed as
+ * the "bff" service identity when TGS_SERVICES_SECRET is provisioned; the
+ * sweep remains the safety net when it is not.
  */
 function financeEvent(type: string, payload: Record<string, unknown>): void {
+  const body = JSON.stringify({ type, ...payload });
+  const signed =
+    FINANCE_SECRET != null
+      ? signInternalRequest(FINANCE_SECRET, {
+          service: "bff",
+          method: "POST",
+          path: "/events",
+          body,
+        })
+      : null;
   void fetch(`${FINANCE_URL}/events`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ type, ...payload }),
+    headers: {
+      "Content-Type": "application/json",
+      ...(signed ?? {}),
+    },
+    body,
     signal: AbortSignal.timeout(2000),
   }).catch(() => undefined);
 }
@@ -323,7 +345,7 @@ function newClaimToken(): string {
 }
 
 function futureIso(ms: number): string {
-  return new Date(Date.now() + ms).toISOString().replace(/\.\d+Z$/, "Z");
+  return new Date(Date.now() + ms).toISOString().replace(/\...Z$/, "Z");
 }
 
 function isTerminalStatus(status: string): boolean {
@@ -669,7 +691,7 @@ export async function settlePaidOrder(
       // to protect — the next sweep or a repeat webhook can take over at
       // once instead of waiting out the full lease window.
       await tbPatch("paynow_settlement_claims", claim.claimRowId, {
-        lease_expires: new Date(Date.now() - 1000).toISOString().replace(/\.\d+Z$/, "Z"),
+        lease_expires: new Date(Date.now() - 1000).toISOString().replace(/\...Z$/, "Z"),
       }).catch(() => undefined);
       const row = await getSettlementByReference(session.reference);
       if (row && !isTerminalStatus(row.status)) {
@@ -834,7 +856,7 @@ async function ensureOrderPayAudit(
   });
 }
 
-// ── reference + redirect helpers ──────────────────────────────────────
+// ── reference + redirect helpers ──────────────────────────────────
 
 /** Merchant reference, e.g. TS-ORDR13-1760879823001 (order id + epoch ms). */
 export function makeReference(orderId: number): string {
