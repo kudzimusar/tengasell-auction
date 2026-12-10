@@ -1,0 +1,130 @@
+# finance-atomicity-cert.mjs receipt — TENGASELL-BACKEND-READINESS-01 LR03 Task 2
+# run @ 2026-12-10T04:00:25Z from the published branch bytes (bun 1.3.14, throwaway store)
+# Financial atomicity + recovery: BOTH failure modes (throw + hard-crash exit 86) at every
+# one of the 13 published FAULT_POINTS — zero durable writes after each fault, replay
+# completes exactly once, replayed replay refused/no-op, whole book balanced (FIN-009).
+
+throwaway store: /tmp/fin-atomic-JAGuWM/finance.db
+
+TENGASELL-BACKEND-READINESS-01 LR03 — financial atomicity + recovery certification
+[PASS] A0 the published FAULT_POINTS inventory is exactly the 13 certified points — 13 points
+
+── Phase 1 — THROW mode (A1–A13): the transition faults, rolls back, replays once 
+[PASS] A1 fund:after-ledger THROW mode: the transition faults inside the transaction — fault injection at fund:after-ledger
+[PASS] A1 fund:after-ledger: ZERO durable writes after the fault (legs, claim, receipt, order_finance)
+[PASS] A1 fund:after-ledger: the replay completes the funding exactly once — escrow legs 2
+[PASS] A1 fund:after-ledger: the replayed funding is a no-op (exactly-once)
+[PASS] A2 fund:after-receipt THROW mode: the transition faults inside the transaction — fault injection at fund:after-receipt
+[PASS] A2 fund:after-receipt: ZERO durable writes after the fault (legs, claim, receipt, order_finance)
+[PASS] A2 fund:after-receipt: the replay completes the funding exactly once — escrow legs 2
+[PASS] A2 fund:after-receipt: the replayed funding is a no-op (exactly-once)
+[PASS] A3 fund:after-order-finance THROW mode: the transition faults inside the transaction — fault injection at fund:after-order-finance
+[PASS] A3 fund:after-order-finance: ZERO durable writes after the fault (legs, claim, receipt, order_finance)
+[PASS] A3 fund:after-order-finance: the replay completes the funding exactly once — escrow legs 2
+[PASS] A3 fund:after-order-finance: the replayed funding is a no-op (exactly-once)
+[PASS] A4 release:after-ledger THROW mode: the transition faults inside the transaction — fault injection at release:after-ledger
+[PASS] A4 release:after-ledger: ZERO durable writes after the fault (legs, claim, status, custody, balance)
+[PASS] A4 release:after-ledger: the recovery replay releases exactly once — §4A split: seller 8740c + revenue 460c + custody 800c — legs 4 · net 8740c
+[PASS] A4 release:after-ledger: the replayed release is a no-op (exactly-once)
+[PASS] A5 cancel:after-ledger THROW mode: the transition faults inside the transaction — fault injection at cancel:after-ledger
+[PASS] A5 cancel:after-ledger: ZERO durable writes after the fault (legs, claim, status)
+[PASS] A5 cancel:after-ledger: the recovery replay cancels exactly once
+[PASS] A5 cancel:after-ledger: the replayed cancel is a no-op (exactly-once)
+[PASS] A6 refund:after-ledger THROW mode: the transition faults inside the transaction — fault injection at refund:after-ledger
+[PASS] A6 refund:after-ledger: ZERO durable writes after the fault (legs, claim, escrow, refund, credit note)
+[PASS] A6 refund:after-ledger: the recovery replay processes the refund exactly once — escrow 9500c
+[PASS] A6 refund:after-ledger: the replayed refund processing is a no-op (idempotent)
+[PASS] A7 refund:after-credit-note THROW mode: the transition faults inside the transaction — fault injection at refund:after-credit-note
+[PASS] A7 refund:after-credit-note: ZERO durable writes after the fault (legs, claim, escrow, refund, credit note)
+[PASS] A7 refund:after-credit-note: the recovery replay processes the refund exactly once — escrow 9500c
+[PASS] A7 refund:after-credit-note: the replayed refund processing is a no-op (idempotent)
+[PASS] A8 payout.approve:after-ledger THROW mode: the transition faults inside the transaction — fault injection at payout.approve:after-ledger
+[PASS] A8 payout.approve:after-ledger: ZERO durable writes after the fault (legs, claim, payout flip)
+[PASS] A8 payout.approve:after-ledger: the recovery replay approves exactly once — available 7740c
+[PASS] A8 payout.approve:after-ledger: the replayed approval is refused (exactly-once) — payout is approved
+[PASS] A9 payout.pay:after-ledger THROW mode: the transition faults inside the transaction — fault injection at payout.pay:after-ledger
+[PASS] A9 payout.pay:after-ledger: ZERO durable writes after the fault (legs, claim, payout flip)
+[PASS] A9 payout.pay:after-ledger: the recovery replay pays exactly once
+[PASS] A9 payout.pay:after-ledger: the replayed payment is refused (exactly-once) — payout is paid
+[PASS] A10 payout.unearmark:after-ledger THROW mode: the transition faults inside the transaction — fault injection at payout.unearmark:after-ledger
+[PASS] A10 payout.unearmark:after-ledger: ZERO durable writes after the fault (legs, claim, payout flip)
+[PASS] A10 payout.unearmark:after-ledger: the recovery replay un-earmarks exactly once — available 8740c
+[PASS] A10 payout.unearmark:after-ledger: the replayed reversal changes nothing (idempotent)
+[PASS] A11 payout.return:after-ledger THROW mode: the transition faults inside the transaction — fault injection at payout.return:after-ledger
+[PASS] A11 payout.return:after-ledger: ZERO durable writes after the fault (legs, claim, payout flip)
+[PASS] A11 payout.return:after-ledger: the recovery replay recalls the funds exactly once — available 8740c
+[PASS] A11 payout.return:after-ledger: the replayed reversal changes nothing (idempotent)
+[PASS] A12 chargeback:after-ledger THROW mode: the transition faults inside the transaction — fault injection at chargeback:after-ledger
+[PASS] A12 chargeback:after-ledger: ZERO durable writes after the fault (legs, claim, chargeback, custody)
+[PASS] A12 chargeback:after-ledger: the recovery replay resolves exactly once — §4A custody drained first (800c), never clawed from the seller — seller 6678c (8740 − 2062 clawback)
+[PASS] A12 chargeback:after-ledger: the replayed resolution is refused (exactly-once) — chargeback already resolved
+[PASS] A13 §4A gate: disbursement is refused under the default platform_hold policy — shipping disbursement requires an active policy version with shipping_recipient=seller (§4A)
+[PASS] A13 §4A owner act: recording seller appends a NEW immutable policy version — policyVersion 2
+[PASS] A13 §4A history: the superseded platform_hold version is preserved verbatim — v1→v2 · 2 versions
+[PASS] A13 disburse:after-ledger THROW mode: the transition faults inside the transaction — fault injection at disburse:after-ledger
+[PASS] A13 disburse:after-ledger: ZERO durable writes after the fault (legs, claim, custody flip)
+[PASS] A13 disburse:after-ledger: the recovery replay disburses exactly once — seller 9540c
+[PASS] A13 disburse:after-ledger: the replayed disbursement is refused (exactly-once) — shipping for this order was already disbursed
+[PASS] A13 disburse:after-ledger: §4A restore: platform_hold is re-recorded as a NEW version (history never rewritten) — v3 active · 3 versions preserved
+
+── Phase 2 — EXIT mode (hard-crash matrix): the process dies at the point, SQLite recovers 
+[PASS] A1 fund:after-ledger EXIT mode: the process dies at the point (exit 86) — status 86 · [finance] FINANCE_FAULT hard exit at fund:after-ledger
+[PASS] A1 fund:after-ledger (after the hard crash): ZERO durable writes after the fault (legs, claim, receipt, order_finance)
+[PASS] A1 fund:after-ledger (recovered): the replay completes the funding exactly once — escrow legs 2
+[PASS] A1 fund:after-ledger (recovered): the replayed funding is a no-op (exactly-once)
+[PASS] A2 fund:after-receipt EXIT mode: the process dies at the point (exit 86) — status 86 · [finance] FINANCE_FAULT hard exit at fund:after-receipt
+[PASS] A2 fund:after-receipt (after the hard crash): ZERO durable writes after the fault (legs, claim, receipt, order_finance)
+[PASS] A2 fund:after-receipt (recovered): the replay completes the funding exactly once — escrow legs 2
+[PASS] A2 fund:after-receipt (recovered): the replayed funding is a no-op (exactly-once)
+[PASS] A3 fund:after-order-finance EXIT mode: the process dies at the point (exit 86) — status 86 · [finance] FINANCE_FAULT hard exit at fund:after-order-finance
+[PASS] A3 fund:after-order-finance (after the hard crash): ZERO durable writes after the fault (legs, claim, receipt, order_finance)
+[PASS] A3 fund:after-order-finance (recovered): the replay completes the funding exactly once — escrow legs 2
+[PASS] A3 fund:after-order-finance (recovered): the replayed funding is a no-op (exactly-once)
+[PASS] A4 release:after-ledger EXIT mode: the process dies at the point (exit 86) — status 86 · [finance] FINANCE_FAULT hard exit at release:after-ledger
+[PASS] A4 release:after-ledger (after the hard crash): ZERO durable writes after the fault (legs, claim, status, custody, balance)
+[PASS] A4 release:after-ledger (recovered): the recovery replay releases exactly once — §4A split: seller 8740c + revenue 460c + custody 800c — legs 4 · net 8740c
+[PASS] A4 release:after-ledger (recovered): the replayed release is a no-op (exactly-once)
+[PASS] A5 cancel:after-ledger EXIT mode: the process dies at the point (exit 86) — status 86 · [finance] FINANCE_FAULT hard exit at cancel:after-ledger
+[PASS] A5 cancel:after-ledger (after the hard crash): ZERO durable writes after the fault (legs, claim, status)
+[PASS] A5 cancel:after-ledger (recovered): the recovery replay cancels exactly once
+[PASS] A5 cancel:after-ledger (recovered): the replayed cancel is a no-op (exactly-once)
+[PASS] A6 refund:after-ledger EXIT mode: the process dies at the point (exit 86) — status 86 · [finance] FINANCE_FAULT hard exit at refund:after-ledger
+[PASS] A6 refund:after-ledger (after the hard crash): ZERO durable writes after the fault (legs, claim, escrow, refund, credit note)
+[PASS] A6 refund:after-ledger (recovered): the recovery replay processes the refund exactly once — escrow 9500c
+[PASS] A6 refund:after-ledger (recovered): the replayed refund processing is a no-op (idempotent)
+[PASS] A7 refund:after-credit-note EXIT mode: the process dies at the point (exit 86) — status 86 · [finance] FINANCE_FAULT hard exit at refund:after-credit-note
+[PASS] A7 refund:after-credit-note (after the hard crash): ZERO durable writes after the fault (legs, claim, escrow, refund, credit note)
+[PASS] A7 refund:after-credit-note (recovered): the recovery replay processes the refund exactly once — escrow 9500c
+[PASS] A7 refund:after-credit-note (recovered): the replayed refund processing is a no-op (idempotent)
+[PASS] A8 payout.approve:after-ledger EXIT mode: the process dies at the point (exit 86) — status 86 · [finance] FINANCE_FAULT hard exit at payout.approve:after-ledger
+[PASS] A8 payout.approve:after-ledger (after the hard crash): ZERO durable writes after the fault (legs, claim, payout flip)
+[PASS] A8 payout.approve:after-ledger (recovered): the recovery replay approves exactly once — available 7740c
+[PASS] A8 payout.approve:after-ledger (recovered): the replayed approval is refused (exactly-once) — payout is approved
+[PASS] A9 payout.pay:after-ledger EXIT mode: the process dies at the point (exit 86) — status 86 · [finance] FINANCE_FAULT hard exit at payout.pay:after-ledger
+[PASS] A9 payout.pay:after-ledger (after the hard crash): ZERO durable writes after the fault (legs, claim, payout flip)
+[PASS] A9 payout.pay:after-ledger (recovered): the recovery replay pays exactly once
+[PASS] A9 payout.pay:after-ledger (recovered): the replayed payment is refused (exactly-once) — payout is paid
+[PASS] A10 payout.unearmark:after-ledger EXIT mode: the process dies at the point (exit 86) — status 86 · [finance] FINANCE_FAULT hard exit at payout.unearmark:after-ledger
+[PASS] A10 payout.unearmark:after-ledger (after the hard crash): ZERO durable writes after the fault (legs, claim, payout flip)
+[PASS] A10 payout.unearmark:after-ledger (recovered): the recovery replay un-earmarks exactly once — available 8740c
+[PASS] A10 payout.unearmark:after-ledger (recovered): the replayed reversal changes nothing (idempotent)
+[PASS] A11 payout.return:after-ledger EXIT mode: the process dies at the point (exit 86) — status 86 · [finance] FINANCE_FAULT hard exit at payout.return:after-ledger
+[PASS] A11 payout.return:after-ledger (after the hard crash): ZERO durable writes after the fault (legs, claim, payout flip)
+[PASS] A11 payout.return:after-ledger (recovered): the recovery replay recalls the funds exactly once — available 8740c
+[PASS] A11 payout.return:after-ledger (recovered): the replayed reversal changes nothing (idempotent)
+[PASS] A12 chargeback:after-ledger EXIT mode: the process dies at the point (exit 86) — status 86 · [finance] FINANCE_FAULT hard exit at chargeback:after-ledger
+[PASS] A12 chargeback:after-ledger (after the hard crash): ZERO durable writes after the fault (legs, claim, chargeback, custody)
+[PASS] A12 chargeback:after-ledger (recovered): the recovery replay resolves exactly once — §4A custody drained first (800c), never clawed from the seller — seller 6678c (8740 − 2062 clawback)
+[PASS] A12 chargeback:after-ledger (recovered): the replayed resolution is refused (exactly-once) — chargeback already resolved
+[PASS] A13 disburse:after-ledger EXIT mode: the process dies at the point (exit 86) — status 86 · [finance] FINANCE_FAULT hard exit at disburse:after-ledger
+[PASS] A13 disburse:after-ledger (after the hard crash): ZERO durable writes after the fault (legs, claim, custody flip)
+[PASS] A13 disburse:after-ledger (recovered): the recovery replay disburses exactly once — seller 9540c
+[PASS] A13 disburse:after-ledger (recovered): the replayed disbursement is refused (exactly-once) — shipping for this order was already disbursed
+[PASS] A13 disburse:after-ledger (recovered): §4A restore: platform_hold is re-recorded as a NEW version (history never rewritten) — v5 active · 5 versions preserved
+
+── globals ───────────────────────────────────────────────────────
+[PASS] FIN-009 the whole book balances through every fault + recovery cycle — 66 transactions
+[PASS] finance_ops holds exactly one claim per completed transition (durable idempotency) — 66 claims · 0 duplicates
+
+────────────────────────────────────────────────────────────────────────
+ATOMICITY-CERT PASS — 112 passed, 0 failed

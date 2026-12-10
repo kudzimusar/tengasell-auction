@@ -1,0 +1,11 @@
+TENGASELL-BACKEND-READINESS-01 — post-restart verification @ 2026-12-09T01:28:50.682Z
+
+[PASS] gateway + BFF answer after restart — HTTP 200
+[PASS] TrailBase users survived the restart (login works)
+[PASS] trade-engine socket.io re-attaches through the gateway
+[PASS] order_finance row survived the restart — escrow 10000c status released pv 1
+[PASS] escrow transaction rows survived — 2 legs
+[PASS] ledger still balances after restart
+[PASS] cross-database: records order final_price ↔ finance item_price_cents agree — records 9200c ↔ finance 9200c
+
+POST-RESTART PASS — 7 passed, 0 failed

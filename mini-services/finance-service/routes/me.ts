@@ -1,7 +1,7 @@
 // User endpoints — /me/* (the user is identified by the x-tgs-user header
 // set by the Next BFF; query usernames are NEVER trusted for scoping).
 
-import { HttpError, bodyOptStr, bodyStr, type AddRoute, type Ctx } from "../http";
+import { HttpError, bodyOptStr, bodyStr, type AddRoute, type Ctx, type RouteHandler } from "../http";
 import { all, get, insert } from "../db";
 import { nowIso, toIsoOut, centsToUsd, parseAmountCents } from "../util";
 import {
@@ -17,6 +17,15 @@ import {
 function requireUser(ctx: Ctx): string {
   return ctx.requireUser();
 }
+
+// SEC-LR03 Task 1: /me/* is reachable only through the verified BFF service
+// identity (the index.ts surface allowlist enforces it; defence in depth
+// here). The asserted username still scopes every query — inside a channel
+// that already proved a legitimate internal caller.
+const me = (handler: RouteHandler): RouteHandler => (ctx) => {
+  ctx.requireService("bff");
+  return handler(ctx);
+};
 
 export function payoutOut(r: Record<string, unknown>): Record<string, unknown> {
   return {
@@ -58,7 +67,7 @@ export function invoiceOut(r: Record<string, unknown>): Record<string, unknown> 
 
 export function registerMeRoutes(on: AddRoute): void {
   // GET /me/overview → balance cards + escrow in flight + next payout
-  on("GET", "/me/overview", (ctx) => {
+  on("GET", "/me/overview", me((ctx) => {
     const user = requireUser(ctx);
     const cfg = getConfig();
     const available = accountBalance(sellerAccount(user));
@@ -88,18 +97,18 @@ export function registerMeRoutes(on: AddRoute): void {
       feePct: cfg.fee_pct,
       vatPct: cfg.vat_pct,
     };
-  });
+  }));
 
   // GET /me/payouts → my payout history
-  on("GET", "/me/payouts", (ctx) => {
+  on("GET", "/me/payouts", me((ctx) => {
     const user = requireUser(ctx);
     const rows = all(`SELECT * FROM payouts WHERE username = ? ORDER BY id DESC LIMIT 100`, [user]);
     return { payouts: rows.map(payoutOut) };
-  });
+  }));
 
   // POST /me/payouts {amountCents|amount, method:"ecocash"|"bank", destination,
   //                   idNumber (REQUIRED — MKT-002/GOV-005 payout KYC), taxNumber?}
-  on("POST", "/me/payouts", (ctx) => {
+  on("POST", "/me/payouts", me((ctx) => {
     const user = requireUser(ctx);
     const cfg = getConfig();
     const amountCents =
@@ -131,17 +140,17 @@ export function registerMeRoutes(on: AddRoute): void {
     );
     const row = get(`SELECT * FROM payouts WHERE id = ?`, [id]);
     return { payout: payoutOut(row!) };
-  });
+  }));
 
   // GET /me/invoices → my monthly fee invoices
-  on("GET", "/me/invoices", (ctx) => {
+  on("GET", "/me/invoices", me((ctx) => {
     const user = requireUser(ctx);
     const rows = all(`SELECT * FROM invoices WHERE username = ? ORDER BY id DESC LIMIT 60`, [user.toLowerCase()]);
     return { invoices: rows.map(invoiceOut) };
-  });
+  }));
 
   // GET /me/earnings → order-by-order fee/earnings breakdown (MKT-025/GOV-004)
-  on("GET", "/me/earnings", (ctx) => {
+  on("GET", "/me/earnings", me((ctx) => {
     const user = requireUser(ctx);
     const rows = all(`SELECT * FROM order_finance WHERE seller = ? ORDER BY order_id DESC LIMIT 200`, [user]);
     const items = rows.map((r) => {
@@ -169,11 +178,11 @@ export function registerMeRoutes(on: AddRoute): void {
       totals,
       featuredFeesCents: Math.round(Number(featuredFees?.n ?? 0)),
     };
-  });
+  }));
 
   // GET /me/receipt/:orderId → buyer receipt (COM-020) + finance breakdown.
   // Scoped: the caller must be the buyer or the seller (admins allowed).
-  on("GET", "/me/receipt/:orderId", (ctx) => {
+  on("GET", "/me/receipt/:orderId", me((ctx) => {
     const user = requireUser(ctx);
     const orderId = Number(ctx.params.orderId);
     if (!Number.isInteger(orderId) || orderId <= 0) throw new HttpError(400, "bad order id", "bad_field");
@@ -195,5 +204,5 @@ export function registerMeRoutes(on: AddRoute): void {
         : null,
       finance: orderFinanceOut(fin),
     };
-  });
+  }));
 }

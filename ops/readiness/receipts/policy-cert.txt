@@ -1,0 +1,26 @@
+# finance-policy-cert.mjs receipt — §4A-corrected rerun (SEC-LR03 Task 3, run @ 2026-12-10T04:00:33Z)
+# The C6 release-split assertion was corrected to the §4A custody split: under the default
+# platform_hold policy the seller is credited item − fee − VAT ONLY (8740c) and the shipping
+# portion (800c) moves to shipping_liability:<orderId> custody. The pre-§4A receipt asserted
+# seller 9540c — the automatic seller credit of shipping this remediation removed (the
+# superseded LR02-era receipt stays in git history). A custody-tracking check was added.
+
+throwaway store: /tmp/fin-policy-S4gDHM/finance.db
+
+[PASS] C1 default policy: provisional 5% commission + synthetic 0% tax — fee_pct 0.05 · vat_pct 0
+[PASS] C2 re-ensure is idempotent (no duplicate version rows) — 1 → 1
+[PASS] C4 order A stamps governing version v1 — pv 1 = v1
+[PASS] C5 commission on the winning bid only: 5% × 9200c = 460c (not 5% × 10000c) — fee 460c
+[PASS] C3 policy change appends a NEW version (history grows, never rewrites) — v1 → v2
+[PASS] C3 historical version preserved verbatim — v1 [0.05, 0, superseded]
+[PASS] C4 order B stamps the NEW governing version with NEW pricing — pv 2 · fee 736c (8% × 9200)
+[PASS] C4 order A keeps the ORIGINAL pricing after the change — fee 460c
+[PASS] C6 both releases succeed under 0% and 15% VAT policies
+[PASS] C6 zero-value treatment: 0% VAT books NO vat_liability leg — 4 legs: escrow_liability:10000, seller_balance:s1:8740, platform_revenue:460, shipping_liability:101:800
+[PASS] C6 §4A release split: escrow 10000c = seller 8740c + revenue 460c + shipping custody 800c
+[PASS] C6 §4A custody is tracked separately (shipping_held_cents + the custody account balance)
+[PASS] C7 duplicate fundEscrow replay is a no-op
+[PASS] C7 duplicate releaseEscrow replay is a no-op
+[PASS] C8 whole ledger balances (FIN-009) — 4 transactions
+
+POLICY-CERT PASS — 15 passed, 0 failed

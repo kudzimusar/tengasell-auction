@@ -1,0 +1,21 @@
+restore-isolated → /home/z/tgs-integ/restore-2026-12-09T01-12-41
+
+  restored: finance.db comms.db trust.db govern.db platform.db traildepot/
+
+[PASS] integrity_check: finance.db — ok
+[PASS] integrity_check: comms.db — ok
+[PASS] integrity_check: trust.db — ok
+[PASS] integrity_check: govern.db — ok
+[PASS] integrity_check: platform.db — ok
+[PASS] restored records depot boots (TrailBase serves)
+[PASS] restored records store returns the order — order 7 status delivered price 92
+[PASS] restored finance holds the order — escrow 10000c pv 1
+[PASS] restored ledger transaction is present and balanced — 2 legs
+[PASS] restored whole ledger balances
+[PASS] restored policy history preserved — v1 5%/0%
+[PASS] cross-database agreement: records final_price ↔ finance item_price_cents — records 9200c ↔ finance 9200c
+[PASS] cross-database agreement: buyer username matches — readybuyer01 ↔ readybuyer01
+[PASS] cross-database agreement: seller username matches — readyseller01 ↔ readyseller01
+
+RESTORE-ISOLATED PASS — 14 passed, 0 failed
+(non-destructive: live stores untouched; throwaway tree /home/z/tgs-integ/restore-2026-12-09T01-12-41)

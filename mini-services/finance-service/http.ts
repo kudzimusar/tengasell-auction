@@ -1,5 +1,7 @@
 // HTTP plumbing shared by the router and route modules (mirrors comms).
 
+import type { ServiceId } from "../service-auth";
+
 export class HttpError extends Error {
   constructor(
     public status: number,
@@ -17,16 +19,24 @@ export interface Ctx {
   params: Record<string, string>;
   /** Parsed JSON body (POST/PUT) or null. */
   body: Record<string, unknown> | null;
-  /** Raw request text — used for internal-token verification. */
+  /** Raw request text — used for internal service-identity verification. */
   rawBody: string | null;
-  /** x-tgs-user header — username set by the Next BFF. */
+  /** x-tgs-user header — username set by the Next BFF. Only honoured inside
+   *  an already service-authenticated channel (SEC-LR03 Task 1). */
   user: string | null;
-  /** x-tgs-admin header === "1" — BFF asserts the caller is an admin. */
+  /** x-tgs-admin header === "1" — BFF asserts the caller is an admin. Only
+   *  honoured inside an already service-authenticated channel. */
   admin: boolean;
+  /** VERIFIED internal service identity (SEC-LR03 Task 1): the HMAC-signed
+   *  caller this request actually came from, or null when the request
+   *  failed verification (the route never runs in that case). */
+  service: ServiceId | null;
   requireUser(): string;
   requireAdmin(): void;
-  /** Verify the shared internal service token (x-tgs-internal, §F). */
-  requireInternal(): void;
+  /** Refuse the request unless the VERIFIED service identity is one of the
+   *  named internal callers. 401 when unauthenticated, 403 when the
+   *  authenticated service is not permitted on this surface. */
+  requireService(...allowed: ServiceId[]): ServiceId;
 }
 
 export type RouteHandler = (ctx: Ctx) => unknown | Promise<unknown>;

@@ -1,0 +1,26 @@
+✔ no allowlist: privileged services are refused (fail closed) (2.150633ms)
+✔ no allowlist: the finance ledger cannot be reached through the gateway (0.193442ms)
+✔ no allowlist: app-tier ports still work (the app keeps functioning) (0.274097ms)
+✔ allowlist set: unlisted ports are refused (0.205732ms)
+✔ privileged port needs two keys: named in the allowlist AND GATEWAY_ALLOW_INTERNAL=1 (0.167001ms)
+✔ GATEWAY_ALLOW_INTERNAL alone does not open a privileged port (0.093506ms)
+✔ non-numeric or empty transform ports are refused (0.092706ms)
+✔ port map is applied after the allow checks (0.130255ms)
+✔ no transform port: request goes to the app (0.152735ms)
+✔ internal assertion headers are stripped from caller requests (0.260995ms)
+✔ every internal header name is stripped, case-insensitively (0.599123ms)
+✔ trust-client-headers escape hatch restores pass-through (0.09206ms)
+✔ traversal segments are refused, not resolved (0.138347ms)
+✔ internal path shapes are refused even on an allowed port (0.173872ms)
+✔ double separators collapse but do not unlock internal shapes (0.089568ms)
+✔ malformed percent-encoding fails closed (0.096206ms)
+✔ encoded variants cannot smuggle traversal or internal paths (0.083772ms)
+✔ socket.io path keeps its trailing slash through the transform (0.116589ms)
+ℹ tests 18
+ℹ suites 0
+ℹ pass 18
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 65.233342

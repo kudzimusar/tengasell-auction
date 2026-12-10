@@ -53,9 +53,14 @@ const TRAILBASE = process.env.TRAILBASE_URL ?? "http://localhost:3001";
 // a single JSON payload, e.g. { ok: false, error: "..." } or { ok: true, ... }).
 type Ack = (response: unknown) => void;
 const ADMIN_USERNAME = process.env.ADMIN_USERNAME ?? "admin";
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD ?? "Tengasell#2025";
+// READINESS-01 SEC-01 (fail-closed service identity): no seed fallback.
+// The seed password is public in this repository's history, so an engine
+// booted without ADMIN_PASSWORD must fail loudly rather than silently
+// authenticate with a published credential — same doctrine as the BFF's
+// trailbase-admin.ts.
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD ?? "";
 
-// ── TrailBase REST helpers ───────────────────────────────────────────
+// ── TrailBase REST helpers ───────────────────────────────────────
 let adminToken: string | null = null;
 
 async function tbLogin(): Promise<string> {
@@ -147,7 +152,7 @@ function bidIncrement(price: number): number {
   return 25;
 }
 
-// ── socket identity ──────────────────────────────────────────────────
+// ── socket identity ──────────────────────────────────────
 interface Identity {
   id: string; // _user uuid (base64 in JSON)
   username: string;
@@ -196,7 +201,7 @@ async function resolveIdentity(token: unknown): Promise<Identity | null> {
   }
 }
 
-// ── notifications + audit ────────────────────────────────────────────
+// ── notifications + audit ────────────────────────────────────
 async function notify(user: string, type: string, title: string, body: string, link: string) {
   if (!user) return;
   const id = await createRecord("notifications", {
@@ -231,7 +236,7 @@ async function audit(
   });
 }
 
-// ── TUCS comms bridge (Task 11-d) ────────────────────────────────
+// ── TUCS comms bridge (Task 11-d) ────────────────────────────
 // Fire-and-forget event emission to the comms-service (:3005) so users
 // get channel notifications (email / Telegram / WhatsApp / Messenger)
 // per their preference matrix. EVERY call is non-blocking: 2s timeout,
@@ -294,7 +299,7 @@ function commsRelayOut(input: {
   });
 }
 
-// ── Finance bridge (Task 12-b, worklog 12-plan §F) ───────────────────
+// ── Finance bridge (Task 12-b, worklog 12-plan §F) ───────────
 // Fire-and-forget lifecycle events to the finance-service (:3006) so the
 // ledger/escrow engine tracks every order (order.paid funds escrow,
 // order.delivered opens the dispute window, order.cancelled reverses it).
@@ -317,7 +322,7 @@ function financeEvent(type: string, payload: Record<string, unknown>): void {
     .catch((err) => console.warn("[finance] /events unreachable:", (err as Error).message));
 }
 
-// ── bidding rules (authoritative) ──────────────────────────────────
+// ── bidding rules (authoritative) ──────────────────────────
 interface BidOutcome {
   ok: boolean;
   error?: string;
@@ -605,7 +610,7 @@ async function advanceRoom(session: any): Promise<void> {
   if (updated) io.emit("room:update", { session: updated });
 }
 
-// ── sweeps ───────────────────────────────────────────────────────────
+// ── sweeps ─────────────────────────────────────
 async function sweepAuctions() {
   const due = await getRecords(
     "auctions",
@@ -734,7 +739,7 @@ async function reviveExpiredAuctions() {
   if (expired.length > 0) console.log(`[boot] revived ${expired.length} expired live auctions`);
 }
 
-// ── Gap-8 sweeps ────────────────────────────────────────────────────
+// ── Gap-8 sweeps ────────────────────────────────────────
 // Live-room hammer clock: when close_at elapses with no new bid, the lot
 // sells to the high bidder (going-going-sold) and the room auto-advances.
 async function sweepLiveRooms() {
@@ -880,7 +885,7 @@ async function sweepSavedSearches() {
   }
 }
 
-// ── server ───────────────────────────────────────────────────────────
+// ── server ───────────────────────────────────
 const httpServer = createServer((req, res) => {
   if (req.method === "GET" && (req.url === "/" || (req.url ?? "").startsWith("/?"))) {
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -903,7 +908,7 @@ const httpServer = createServer((req, res) => {
   res.end();
 });
 
-// ── dev-server supervisor (anchor-spawned children persist) ──────────
+// ── dev-server supervisor (anchor-spawned children persist) ──────
 import net from "node:net";
 import fs from "node:fs";
 import { spawn as cpSpawn } from "node:child_process";
@@ -1078,7 +1083,7 @@ io.on("connection", (socket: Socket) => {
     }
   });
 
-  // ── Gap-8: Best-Offer / haggle ──────────────────────────────────────
+  // ── Gap-8: Best-Offer / haggle ──────────────────────────
   socket.on("offer:submit", async (data: any, ack?: Ack) => {
     try {
       const user = await requireAuth();
@@ -2157,7 +2162,7 @@ io.on("connection", (socket: Socket) => {
   });
 });
 
-// ── boot ─────────────────────────────────────────────────────────────
+// ── boot ─────────────────────────────────────
 httpServer.listen(PORT, HOST, () => {
   console.log(`[trade-engine] listening on ${HOST}:${PORT}`);
   void (async () => {
