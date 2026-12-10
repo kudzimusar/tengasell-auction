@@ -3,12 +3,22 @@
 // Double-entry ledger · escrow · final-value fees + VAT · seller balances ·
 // payouts (KYC + dual approval + sanctions confirm) · refunds + credit
 // notes · chargebacks · invoices · receipts · bank reconciliation lite ·
-// VAT tax packs · reconciliation tie-out against TrailBase (:3001).
+// VAT tax packs · reconciliation tie-out against TrailBase.
 //
-// Auth model: the Next BFF sets `x-tgs-user: <username>` for user endpoints
-// and `x-tgs-admin: 1` for admin endpoints. POST /events is internal
-// (trade-engine, fire-and-forget); POST /internal/refund requires the
-// shared `x-tgs-internal` header (§F).
+// AUTH MODEL (SEC-LR03 Task 1): /health is public for stack probes. EVERY
+// other surface requires a VERIFIED INTERNAL SERVICE IDENTITY — an
+// HMAC-SHA256 signature over the canonical request material
+// (mini-services/service-auth.ts) with a database-enforced single-use
+// nonce. The asserted headers (`x-tgs-user`, `x-tgs-admin`) are honoured
+// only inside that already-authenticated channel as the USER identity the
+// BFF vouches for — they are never sufficient on their own.
+//
+//   · POST /events      → trade-engine (fire-and-forget) or the BFF (paynow
+//                         settlement path); each event additionally verifies
+//                         the canonical order/payment state against the
+//                         records authority before any obligation is created
+//   · POST /internal/refund → the trust service identity
+//   · /admin/* /me/*    → the BFF service identity (+ user/admin assertion)
 //
 // A 60s internal sweep self-heals the ledger against TrailBase:
 //   · funds escrow for paid orders the events missed (any payment path),
@@ -17,10 +27,16 @@
 //   · reverses escrow for cancelled orders,
 //   · refreshes the cached seller balances.
 
-import { PORT, HOST, DB_PATH, INTERNAL_TOKEN } from "./config";
-import { all, scalar } from "./db"; // module load runs idempotent migrations
+import { PORT, HOST, DB_PATH } from "./config";
+import { all, scalar, run } from "./db"; // module load runs idempotent migrations
 import { HttpError, type Ctx, type Method, type RouteHandler } from "./http";
 import { toCents } from "./util";
+import {
+  loadSecret,
+  verifyServiceSignature,
+  type ServiceId,
+  type VerifyFailure,
+} from "../service-auth";
 import {
   fundEscrow,
   startDisputeWindow,
@@ -36,7 +52,7 @@ import { registerMeRoutes } from "./routes/me";
 import { registerEventRoutes } from "./routes/events";
 import { registerAdminRoutes } from "./routes/admin";
 
-// ── Router ──────────────────────────────────────────────────────────────────────
+// ── Router ──────────────────────────────────────────────────────────────────────────
 
 interface CompiledRoute {
   method: Method;
@@ -73,7 +89,7 @@ registerMeRoutes(on);
 registerEventRoutes(on);
 registerAdminRoutes(on);
 
-// ── Health ──────────────────────────────────────────────────────────────────────
+// ── Health ──────────────────────────────────────────────────────────────────────────
 
 function healthPayload() {
   const ledgerEntries = scalar(`SELECT COUNT(*) AS n FROM ledger_entries`);
@@ -93,7 +109,49 @@ function healthPayload() {
   };
 }
 
-// ── Request handling ────────────────────────────────────────────────────────────
+// ── Internal service identity verification (SEC-LR03 Task 1) ───────────────────
+
+const SERVICE_SECRET = loadSecret();
+
+/** Which verified service identities may reach which surface. The route
+ *  table below is the boundary: everything not listed is refused for EVERY
+ *  service (404 for unauthenticated callers — the route never runs). */
+const SERVICE_ROUTES: { prefix: string; allowed: ServiceId[] }[] = [
+  { prefix: "/events", allowed: ["trade-engine", "bff"] },
+  { prefix: "/internal/refund", allowed: ["trust"] },
+  { prefix: "/admin", allowed: ["bff"] },
+  { prefix: "/me", allowed: ["bff"] },
+];
+
+function noncePrune(): void {
+  run(`DELETE FROM service_nonces WHERE seen_at < datetime('now', '-30 minutes')`);
+}
+
+let nonceCounter = 0;
+
+/** Insert the single-use nonce. UNIQUE violation = replayed request. */
+function consumeNonce(nonce: string, service: string): boolean {
+  try {
+    run(`INSERT INTO service_nonces(nonce, service) VALUES(?, ?)`, [nonce, service]);
+    return true;
+  } catch (e: unknown) {
+    const msg = String((e as Error)?.message ?? e);
+    if (/UNIQUE constraint failed:\s*service_nonces\.nonce/.test(msg)) return false;
+    throw e;
+  }
+}
+
+const AUTH_FAILURES: Record<VerifyFailure, string> = {
+  secret_not_configured: "internal service authentication is not configured on this deployment",
+  missing_headers: "service identity headers are required",
+  unknown_service: "unknown service identity",
+  bad_timestamp: "malformed timestamp",
+  stale_timestamp: "stale timestamp — replays are refused",
+  bad_nonce: "malformed nonce",
+  bad_signature: "signature verification failed",
+};
+
+// ── Request handling ────────────────────────────────────────────────────────────────
 
 function jsonOut(body: unknown, status = 200, contentType = "application/json; charset=utf-8"): Response {
   const payload =
@@ -129,7 +187,48 @@ async function handleRequest(req: Request): Promise<Response> {
 
     const user = req.headers.get("x-tgs-user");
     const admin = req.headers.get("x-tgs-admin") === "1";
-    const internal = req.headers.get("x-tgs-internal");
+
+    // ── SEC-LR03 Task 1: the verifiable internal service identity gate ──
+    // /health is the only public surface. Everything else requires a valid
+    // HMAC signature over method + path + body digest from a KNOWN service,
+    // inside the clock window, with a single-use nonce.
+    let service: ServiceId | null = null;
+    if (url.pathname !== "/health") {
+      if (SERVICE_SECRET == null) {
+        // Fail-closed: no secret provisioned → no internal surface answers.
+        const res = jsonOut({ error: "finance service authentication is not configured", code: "service_auth_unavailable" }, 503);
+        logRequest(req.method, url.pathname, res.status, started);
+        return res;
+      }
+      const headers: Record<string, string | null | undefined> = {
+        "x-tgs-service": req.headers.get("x-tgs-service"),
+        "x-tgs-ts": req.headers.get("x-tgs-ts"),
+        "x-tgs-nonce": req.headers.get("x-tgs-nonce"),
+        "x-tgs-sig": req.headers.get("x-tgs-sig"),
+      };
+      const outcome = verifyServiceSignature(SERVICE_SECRET, headers, {
+        method: req.method,
+        path: url.pathname,
+        rawBody,
+      });
+      if (!outcome.ok) {
+        const res = jsonOut(
+          { error: AUTH_FAILURES[outcome.reason ?? "bad_signature"], code: "service_auth_failed" },
+          401,
+        );
+        logRequest(req.method, url.pathname, res.status, started);
+        return res;
+      }
+      // Single-use nonce: a replay (identical signed request) is refused.
+      if (!consumeNonce(headers["x-tgs-nonce"]!, outcome.service!)) {
+        const res = jsonOut({ error: "replayed nonce — request already processed", code: "service_auth_replay" }, 401);
+        logRequest(req.method, url.pathname, res.status, started);
+        return res;
+      }
+      if (++nonceCounter % 1000 === 0) noncePrune();
+      service = outcome.service ?? null;
+    }
+
     const params: Record<string, string> = {};
     const groups = url.pathname.match(match.regex);
     match.keys.forEach((k, i) => {
@@ -144,6 +243,7 @@ async function handleRequest(req: Request): Promise<Response> {
       rawBody,
       user,
       admin,
+      service,
       requireUser() {
         if (!user) throw new HttpError(401, "x-tgs-user header required", "unauthorized");
         return user;
@@ -151,12 +251,31 @@ async function handleRequest(req: Request): Promise<Response> {
       requireAdmin() {
         if (!admin) throw new HttpError(401, "x-tgs-admin: 1 header required", "forbidden");
       },
-      requireInternal() {
-        if (internal !== INTERNAL_TOKEN) {
-          throw new HttpError(401, "x-tgs-internal header required", "unauthorized");
+      requireService(...allowed: ServiceId[]) {
+        if (service == null) throw new HttpError(401, "verified service identity required", "unauthorized");
+        if (!allowed.includes(service)) {
+          throw new HttpError(403, `this surface is not open to the ${service} service`, "wrong_service");
         }
+        return service;
       },
     };
+
+    // ── the per-surface service allowlist — DEFAULT-DENY: every route
+    // outside the table is refused for every service (only /health and the
+    // four internal surfaces exist, and each names its callers) ────────
+    if (service != null && url.pathname !== "/health") {
+      const rule = SERVICE_ROUTES.find((r) => url.pathname === r.prefix || url.pathname.startsWith(`${r.prefix}/`));
+      // DEFAULT-DENY: a path outside the surface table is refused for
+      // every service (only /health and the four internal surfaces exist).
+      if (!rule || !rule.allowed.includes(service)) {
+        const res = jsonOut(
+          { error: `this surface is not open to the ${service} service`, code: "wrong_service" },
+          403,
+        );
+        logRequest(req.method, url.pathname, res.status, started);
+        return res;
+      }
+    }
 
     const out = await match.handler(ctx);
     const contentType =
@@ -194,7 +313,7 @@ function logRequest(method: string, path: string, status: number, started: numbe
   console.log(`${method} ${path} ${status} ${Date.now() - started}ms`);
 }
 
-// ── The 60s self-heal sweep ─────────────────────────────────────────────────────
+// ── The 60s self-heal sweep ─────────────────────────────────────────────────────────────
 
 async function sweep(): Promise<void> {
   // 1. release escrows whose dispute window elapsed
@@ -252,7 +371,7 @@ async function sweep(): Promise<void> {
   for (const s of sellers) refreshSellerBalance(s.username);
 }
 
-// ── Server ──────────────────────────────────────────────────────────────────────
+// ── Server ──────────────────────────────────────────────────────────────────────────
 
 Bun.serve({
   port: PORT,
@@ -271,3 +390,6 @@ setTimeout(() => {
 }, 5_000);
 
 console.log(`[finance] money layer listening on http://localhost:${PORT} — db=${DB_PATH}`);
+console.log(
+  `[finance] internal service identity: ${SERVICE_SECRET != null ? "verified HMAC channel" : "NOT CONFIGURED (fail-closed)"} — ${SERVICE_ROUTES.length} internal surfaces gated`,
+);
