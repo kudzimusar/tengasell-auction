@@ -10,17 +10,24 @@
 //      token authority). A trust-owned MFA policy (mfa_active with no
 //      TrailBase challenge) gates through trust /mfa/verify instead.
 // Only when every gate passes does the client receive the auth_token.
+//
+// G6G8 §6 identity bridge: after the authority accepts the credential,
+// the Prisma platform mirror is healed (idempotent ensurePlatformUser) —
+// fire-and-forget, never blocking the login, never able to elevate
+// privileges (server-side admin mapping only from the authority's JWT).
 
 import { NextRequest, NextResponse } from "next/server";
 import {
   clientIp,
   clientUa,
+  decodeJwt,
   putPendingTrustMfa,
   trustStatus,
   userB64For,
   writeAudit,
 } from "@/lib/server/platform";
 import { rateLimit } from "@/lib/server/auth-core";
+import { ensurePlatformUser } from "@/lib/server/identity-bridge";
 
 // ── Credential-bruteforce throttle (DAST gap8-g6 finding #2) ──────────
 // Two buckets: per client IP (wide, catches fan-out) and per
@@ -138,5 +145,16 @@ export async function POST(req: NextRequest) {
   }
 
   // ── 4. all gates passed — issue the session ──────────────────────────
+  // Identity bridge: heal the platform mirror for the authenticated user
+  // (idempotent; role mapping is server-side only — TrailBase admin claim
+  // → ADMIN, else BUYER; a failure here never blocks the login).
+  if (token) {
+    try {
+      const claims = decodeJwt(token);
+      void ensurePlatformUser(username, { admin: claims.admin === true }).catch(() => undefined);
+    } catch {
+      void ensurePlatformUser(username).catch(() => undefined);
+    }
+  }
   return NextResponse.json({ ok: true, token, username });
 }

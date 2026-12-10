@@ -37,6 +37,7 @@ import { createServer } from "node:http";
 import { Server, type Socket } from "socket.io";
 import { simulatedPaymentsAllowed } from "./pay-gate";
 import { resolveServicePort } from "../service-port";
+import { loadSecret, signInternalRequest } from "../service-auth";
 import { computeOrderMoney, resolveChargeMode, settlementReference } from "./order-money";
 
 // Portable: port and TrailBase origin are configuration, not constants. A
@@ -306,14 +307,36 @@ function commsRelayOut(input: {
 // Same doctrine as the comms bridge: 2s timeout, errors logged only — the
 // engine behaves IDENTICALLY when finance is down, and the finance 60s
 // self-heal sweep backfills anything a missed event would have done.
+//
+// G6G8 runtime finding: the LR03 finance HMAC channel requires a VERIFIED
+// service identity on /events — the unsigned POST this bridge used was
+// answered 401 and escrow funding silently fell back to the 60s sweep (the
+// journey's immediate money-coherence checks exposed it). The event is now
+// signed with the shared internal-service identity when TGS_SERVICES_SECRET
+// is provisioned (mini-services/service-auth.ts); without a secret the
+// submission stays unsigned and the sweep remains the safety net.
 
 const FINANCE_BASE = process.env.FINANCE_URL ?? "http://127.0.0.1:3006";
+const FINANCE_SECRET = loadSecret();
 
 function financeEvent(type: string, payload: Record<string, unknown>): void {
+  const body = JSON.stringify({ type, ...payload });
+  const signed =
+    FINANCE_SECRET != null
+      ? signInternalRequest(FINANCE_SECRET, {
+          service: "trade-engine",
+          method: "POST",
+          path: "/events",
+          body,
+        })
+      : null;
   void fetch(`${FINANCE_BASE}/events`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ type, ...payload }),
+    headers: {
+      "Content-Type": "application/json",
+      ...(signed ?? {}),
+    },
+    body,
     signal: AbortSignal.timeout(2000),
   })
     .then((res) => {

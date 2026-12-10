@@ -1,8 +1,11 @@
 // ── Tengasell server-side auth & security core ─────────────────
 import { randomBytes, scryptSync, timingSafeEqual, createHash } from "crypto"
 import { getServerSession, Session } from "next-auth"
+import { headers } from "next/headers"
 import { authOptions } from "@/lib/auth"
 import { db } from "@/lib/db"
+import { ensurePlatformUser } from "@/lib/server/identity-bridge"
+import { resolveUserFromToken } from "@/lib/server/paynow-order"
 
 export function hashPassword(password: string): string {
   const salt = randomBytes(16).toString("hex")
@@ -36,13 +39,45 @@ export async function getSession(): Promise<TSession | null> {
 }
 
 export async function requireUser(roles?: Role[]) {
+  // Authority 1 — a NextAuth platform session (e.g. established through
+  // the credentials provider, which itself verifies at TrailBase).
   const s = await getSession()
-  if (!s?.user?.id) return { error: 401 as const, session: null, user: null }
-  const user = await db.user.findUnique({ where: { id: s.user.id } })
-  if (!user || user.status === "DELETED") return { error: 401 as const, session: s, user: null }
-  if (user.status === "SUSPENDED" || user.status === "BANNED") return { error: 403 as const, session: s, user }
-  if (roles && !roles.includes(user.role as Role)) return { error: 403 as const, session: s, user }
-  return { error: null, session: s, user }
+  if (s?.user?.id) {
+    const user = await db.user.findUnique({ where: { id: s.user.id } })
+    if (!user || user.status === "DELETED") return { error: 401 as const, session: s, user: null }
+    if (user.status === "SUSPENDED" || user.status === "BANNED") return { error: 403 as const, session: s, user }
+    if (roles && !roles.includes(user.role as Role)) return { error: 403 as const, session: s, user }
+    return { error: null, session: s, user }
+  }
+
+  // Authority 2 — the TrailBase session token ("Authorization: Bearer …"),
+  // the marketplace's designated authentication authority. G6G8 §6 bridge:
+  // the token is verified at TrailBase (/api/auth/v1/status), the platform
+  // mirror is healed idempotently, and the platform role/status gates then
+  // apply exactly as for a session user. Role mapping on mirror creation is
+  // server-side only (TrailBase admin claim → ADMIN, else BUYER).
+  try {
+    const authz = (await headers()).get("authorization")
+    if (authz && authz.toLowerCase().startsWith("bearer ")) {
+      const resolved = await resolveUserFromToken(authz)
+      if (resolved) {
+        const user = await ensurePlatformUser(resolved.username, { admin: resolved.admin })
+        if (user && user.status !== "DELETED") {
+          const synth: TSession = {
+            expires: new Date(Date.now() + 24 * 3600 * 1000).toISOString(),
+            user: { id: user.id, email: user.email, name: user.name, role: user.role, handle: user.handle, stepUp: false },
+          }
+          if (user.status === "SUSPENDED" || user.status === "BANNED") return { error: 403 as const, session: synth, user }
+          if (roles && !roles.includes(user.role as Role)) return { error: 403 as const, session: synth, user }
+          return { error: null, session: synth, user }
+        }
+      }
+    }
+  } catch {
+    // No request scope (or the authority probe failed) — fall through to 401.
+  }
+
+  return { error: 401 as const, session: null, user: null }
 }
 
 export const STAFF_ROLES: Role[] = ["SUPPORT", "MODERATOR", "FINANCE", "COMPLIANCE", "ADMIN"]

@@ -31,6 +31,7 @@ import { cn } from "@/lib/utils";
 
 interface Touched {
   username: boolean;
+  email: boolean;
   password: boolean;
   repeat: boolean;
 }
@@ -96,16 +97,18 @@ function recordSessionActivity(): void {
 }
 
 export default function RegisterPage() {
-  const { user, loading: authLoading, signUp, signOut } = useAuth();
+  const { user, loading: authLoading, signOut } = useAuth();
   const router = useRouter();
   const { t } = useI18n();
 
   const [username, setUsername] = useState("");
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [repeat, setRepeat] = useState("");
   const [tosAccepted, setTosAccepted] = useState(false);
   const [touched, setTouched] = useState<Touched>({
     username: false,
+    email: false,
     password: false,
     repeat: false,
   });
@@ -113,9 +116,14 @@ export default function RegisterPage() {
   const [submitting, setSubmitting] = useState(false);
 
   const uname = username.trim().toLowerCase();
+  const mail = email.trim().toLowerCase();
   const usernameError =
     touched.username && !usernameValid(uname)
       ? "Use 3–24 letters and numbers only (no spaces or symbols)."
+      : null;
+  const emailError =
+    touched.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(mail)
+      ? "Enter a valid email address (for receipts and account recovery)."
       : null;
   const passwordError =
     touched.password && password.length < 8
@@ -124,25 +132,34 @@ export default function RegisterPage() {
   const repeatError =
     touched.repeat && repeat !== password ? "Passwords don't match." : null;
   const matches = repeat.length > 0 && repeat === password;
+  const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(mail);
   const formValid =
-    usernameValid(uname) && password.length >= 8 && repeat === password && tosAccepted;
+    usernameValid(uname) && emailValid && password.length >= 8 && repeat === password && tosAccepted;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (submitting) return;
     setError(null);
-    setTouched({ username: true, password: true, repeat: true });
-    if (!usernameValid(uname) || password.length < 8 || repeat !== password) return;
+    setTouched({ username: true, email: true, password: true, repeat: true });
+    if (!usernameValid(uname) || !emailValid || password.length < 8 || repeat !== password) return;
     if (!tosAccepted) {
       setError(t("security.register.tosRequired"));
       return;
     }
     setSubmitting(true);
     try {
-      // 1. create the account (TrailBase register — unchanged behavior)
-      const res = await signUp(uname, password);
-      if (!res.ok) {
-        setError(res.error || "Could not create your account. Please try again.");
+      // 1. create the account through the unified BFF register route —
+      //    ONE credential, ONE authority: TrailBase (login identity) + the
+      //    Prisma platform mirror (roles/consents), bridged server-side.
+      //    (G6G8 §6: registration-to-login identity continuity.)
+      const res = await fetch("/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: uname, email: mail, password }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !data.ok) {
+        setError(data.error || "Could not create your account. Please try again.");
         setSubmitting(false);
         return;
       }
@@ -152,9 +169,9 @@ export default function RegisterPage() {
       recordSessionActivity();
       toast({
         title: "Welcome to Tengasell 🎉",
-        description: `@${uname} is live — your first 50 listings are free.`,
+        description: `@${uname} is live — your first 50 listings are free. Sign in to start bidding.`,
       });
-      router.navigate("/");
+      router.navigate("/signin");
     } catch {
       setError("Could not reach the sign-up service. Please try again.");
       setSubmitting(false);
@@ -263,6 +280,41 @@ export default function RegisterPage() {
               <p id="reg-username-hint" className="text-caption text-muted-foreground">
                 3–24 letters and numbers. Usernames are permanent and public — like{" "}
                 <span className="text-teal font-semibold">@simba</span>.
+              </p>
+            )}
+          </div>
+
+          {/* email (G6G8 §6: the account's durable contact identity) */}
+          <div className="space-y-1.5">
+            <Label htmlFor="reg-email" className="text-label">
+              Email
+            </Label>
+            <div className="relative">
+              <Input
+                id="reg-email"
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                onBlur={() => setTouched((s) => ({ ...s, email: true }))}
+                autoComplete="email"
+                spellCheck={false}
+                placeholder="you@example.com"
+                aria-invalid={emailError ? true : undefined}
+                aria-describedby="reg-email-hint"
+                className={cn("h-11 pe-10", emailValid && mail && "border-teal/40")}
+              />
+              {emailValid && mail.length > 0 && (
+                <Check className="absolute inset-y-0 end-3 my-auto size-4 text-ok" aria-hidden="true" />
+              )}
+            </div>
+            {emailError ? (
+              <p role="alert" className="flex items-start gap-1.5 text-caption text-danger font-medium">
+                <AlertCircle className="size-3.5 mt-px shrink-0" aria-hidden="true" />
+                {emailError}
+              </p>
+            ) : (
+              <p id="reg-email-hint" className="text-caption text-muted-foreground">
+                Used for receipts, shipping updates and account recovery.
               </p>
             )}
           </div>
